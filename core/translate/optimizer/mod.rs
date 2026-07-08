@@ -668,6 +668,7 @@ fn add_ephemeral_table_to_update_plan(
         is_strict: false,
         unique_sets: vec![],
         foreign_keys: vec![],
+        partition_spec: None,
     });
 
     let temp_cursor_id = program.alloc_cursor_id_keyed(

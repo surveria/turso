@@ -498,7 +498,7 @@ pub fn init_window<'a>(
     let buffer_table = Arc::new(BTreeTable {
         root_page: 0,
         // TODO: Generating the name this way may cause collisions with real tables in the
-        //  attached database. Other ephemeral tables are created similarly, so it’s left
+        //  attached database. Other ephemeral tables are created similarly, so it's left
         //  as-is for now. Ideally, there should be a way to mark tables as ephemeral so
         //  they can be handled differently from regular tables.
         name: format!("buffer_table_{window_name}"),
@@ -509,6 +509,7 @@ pub fn init_window<'a>(
         unique_sets: vec![],
         has_autoincrement: false,
         foreign_keys: vec![],
+        partition_spec: None,
     });
     let cursor_buffer_read = program.alloc_cursor_id(CursorType::BTreeTable(buffer_table.clone()));
     let cursor_buffer_write = program.alloc_cursor_id(CursorType::BTreeTable(buffer_table.clone()));

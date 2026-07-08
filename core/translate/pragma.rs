@@ -362,6 +362,7 @@ fn update_pragma(
                             columns: turso_cdc_table_columns(),
                             constraints: vec![],
                             options: ast::TableOptions::NONE,
+                            partition: None,
                         },
                         program,
                         &connection,

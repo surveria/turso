@@ -688,8 +688,80 @@ fn parse_table(
         let tbl_ref = if let Table::Virtual(tbl) = table.as_ref() {
             transform_args_into_where_terms(args, internal_id, vtab_predicates, table.as_ref())?;
             Table::Virtual(tbl.clone())
-        } else if let Table::BTree(table) = table.as_ref() {
-            Table::BTree(table.clone())
+        } else if let Table::BTree(btree_table) = table.as_ref() {
+            // Check if this is a partitioned table
+            if let Some(partition_spec) = &btree_table.partition_spec {
+                // For partitioned tables, check if registered with PartitionManager
+                if !connection.is_table_partitioned(&btree_table.name) {
+                    crate::bail_parse_error!(
+                        "SELECT from partitioned table '{}' requires partition configuration. \
+                         Use connection.register_partitioned_table() to configure the partition manager \
+                         for column '{}'.",
+                        btree_table.name,
+                        partition_spec.column.as_str()
+                    );
+                }
+
+                // Get attached partitions
+                let attached_partitions = connection.get_attached_partitions(&btree_table.name);
+
+                if attached_partitions.is_empty() {
+                    crate::bail_parse_error!(
+                        "No partitions attached for table '{}'. \
+                         Use connection.attach_partition() to attach partition files before querying.",
+                        btree_table.name
+                    );
+                }
+
+                if attached_partitions.len() > 1 {
+                    // For multiple partitions, we need UNION ALL federation
+                    // For now, provide instructions to use explicit UNION ALL
+                    let partition_names: Vec<_> = attached_partitions
+                        .iter()
+                        .map(|p| p.db_alias.clone())
+                        .collect();
+                    crate::bail_parse_error!(
+                        "SELECT from partitioned table '{}' with multiple attached partitions \
+                         requires explicit UNION ALL. Attached partitions: [{}]. \n\
+                         Example: SELECT * FROM {}.{} UNION ALL SELECT * FROM {}.{} ...",
+                        btree_table.name,
+                        partition_names.join(", "),
+                        partition_names.first().unwrap_or(&String::new()),
+                        btree_table.name,
+                        partition_names.get(1).unwrap_or(&String::new()),
+                        btree_table.name
+                    );
+                }
+
+                // Single attached partition - use its database_id
+                let partition = attached_partitions.first().unwrap();
+                let partition_db_id = connection
+                    .partition_manager
+                    .read()
+                    .get_partition_by_alias(&btree_table.name, &partition.db_alias)
+                    .and_then(|p| p.database_id)
+                    .ok_or_else(|| {
+                        crate::LimboError::ParseError(format!(
+                            "Partition {} database_id not found",
+                            partition.db_alias
+                        ))
+                    })?;
+
+                // Add JoinedTable with the partition's database_id
+                table_references.add_joined_table(JoinedTable {
+                    op: Operation::default_scan_for(&table),
+                    table: Table::BTree(btree_table.clone()),
+                    identifier: alias.clone().unwrap_or(normalized_qualified_name.clone()),
+                    internal_id: program.table_reference_counter.next(),
+                    join_info: None,
+                    col_used_mask: ColumnUsedMask::default(),
+                    column_use_counts: Vec::new(),
+                    expression_index_usages: Vec::new(),
+                    database_id: partition_db_id,
+                });
+                return Ok(());
+            }
+            Table::BTree(btree_table.clone())
         } else {
             return Err(crate::LimboError::InvalidArgument(
                 "Table type not supported".to_string(),
@@ -775,9 +847,9 @@ fn parse_table(
             has_rowid: true,
             is_strict: false,
             has_autoincrement: false,
-
             unique_sets: vec![],
             foreign_keys: vec![],
+            partition_spec: None,
         });
         drop(view_guard);
 

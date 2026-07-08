@@ -78,9 +78,9 @@ pub fn translate_create_materialized_view(
         has_rowid: true,
         is_strict: false,
         has_autoincrement: false,
-
         unique_sets: vec![],
         foreign_keys: vec![],
+        partition_spec: None,
     });
 
     // Allocate a cursor for writing to the view's btree during population

@@ -21,6 +21,7 @@ pub mod json;
 mod json;
 pub mod mvcc;
 mod parameters;
+pub mod partition;
 mod pragma;
 mod pseudo;
 pub mod schema;
@@ -852,6 +853,7 @@ impl Database {
             fk_pragma: AtomicBool::new(false),
             fk_deferred_violations: AtomicIsize::new(0),
             vtab_txn_states: RwLock::new(HashSet::new()),
+            partition_manager: RwLock::new(partition::PartitionManager::new()),
         });
         self.n_connections
             .fetch_add(1, crate::sync::atomic::Ordering::SeqCst);

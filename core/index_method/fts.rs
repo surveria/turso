@@ -1537,6 +1537,7 @@ fn initialize_btree_storage_table(conn: &Arc<Connection>, table_name: &str) -> R
             ],
             constraints: vec![],
             options: ast::TableOptions::empty(),
+            partition: None,
         },
         temporary: false,
         if_not_exists: true,

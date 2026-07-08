@@ -1436,6 +1436,7 @@ mod tests {
             unique_sets: vec![],
             foreign_keys: vec![],
             has_autoincrement: false,
+            partition_spec: None,
         };
 
         // Create orders table
@@ -1479,6 +1480,7 @@ mod tests {
             has_autoincrement: false,
             foreign_keys: vec![],
             unique_sets: vec![],
+            partition_spec: None,
         };
 
         // Create products table
@@ -1518,6 +1520,7 @@ mod tests {
             has_autoincrement: false,
             foreign_keys: vec![],
             unique_sets: vec![],
+            partition_spec: None,
         };
 
         // Create logs table - without a rowid alias (no INTEGER PRIMARY KEY)
@@ -1551,6 +1554,7 @@ mod tests {
             has_autoincrement: false,
             foreign_keys: vec![],
             unique_sets: vec![],
+            partition_spec: None,
         };
 
         schema

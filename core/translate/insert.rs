@@ -49,9 +49,143 @@ use crate::{
 };
 use std::num::NonZeroUsize;
 use turso_parser::ast::{
-    self, Expr, InsertBody, OneSelect, QualifiedName, ResolveType, ResultColumn, TriggerEvent,
-    TriggerTime, Upsert, UpsertDo, With,
+    self, Expr, InsertBody, Literal, OneSelect, PartitionSpec, QualifiedName, ResolveType,
+    ResultColumn, TriggerEvent, TriggerTime, Upsert, UpsertDo, With,
 };
+
+/// Extract the partition timestamp value from INSERT body.
+///
+/// For partitioned tables, we need to extract the timestamp value from the
+/// VALUES clause to route the INSERT to the correct partition.
+///
+/// # Arguments
+/// * `body` - The INSERT body (VALUES or SELECT)
+/// * `columns` - Explicitly specified columns (empty if not specified)
+/// * `table` - The BTreeTable being inserted into
+/// * `partition_spec` - The partition specification with column name
+///
+/// # Returns
+/// The timestamp value in microseconds, or an error if extraction fails
+fn extract_partition_timestamp(
+    body: &InsertBody,
+    columns: &[ast::Name],
+    table: &Arc<BTreeTable>,
+    partition_spec: &PartitionSpec,
+) -> Result<i64> {
+    let partition_col_name = normalize_ident(partition_spec.column.as_str());
+
+    // Find the index of the partition column
+    let partition_col_idx = if columns.is_empty() {
+        // No columns specified - use table column order
+        table
+            .columns
+            .iter()
+            .position(|c| {
+                c.name
+                    .as_ref()
+                    .map(|n| normalize_ident(n) == partition_col_name)
+                    .unwrap_or(false)
+            })
+            .ok_or_else(|| {
+                LimboError::ParseError(format!(
+                    "Partition column '{}' not found in table '{}'",
+                    partition_col_name, table.name
+                ))
+            })?
+    } else {
+        // Columns specified - find position in column list
+        columns
+            .iter()
+            .position(|c| normalize_ident(c.as_str()) == partition_col_name)
+            .ok_or_else(|| {
+                LimboError::ParseError(format!(
+                    "Partition column '{}' must be included in INSERT column list",
+                    partition_col_name
+                ))
+            })?
+    };
+
+    // Extract the value from the INSERT body
+    match body {
+        InsertBody::Select(select, _) => {
+            // Get the first OneSelect from the compound select
+            let one_select = &select.body.select;
+
+            match one_select {
+                OneSelect::Values(rows) => {
+                    // Get the first row (for routing, we use the first row's timestamp)
+                    let first_row = rows.first().ok_or_else(|| {
+                        LimboError::ParseError("VALUES clause is empty".to_string())
+                    })?;
+
+                    // Get the value at partition column index
+                    let expr = first_row.get(partition_col_idx).ok_or_else(|| {
+                        LimboError::ParseError(format!(
+                            "Partition column index {} out of bounds in VALUES",
+                            partition_col_idx
+                        ))
+                    })?;
+
+                    // Extract the timestamp value from the expression
+                    extract_timestamp_from_expr(expr)
+                }
+                OneSelect::Select { .. } => {
+                    // For INSERT ... SELECT, we cannot statically determine the partition
+                    // This would require runtime routing
+                    Err(LimboError::ParseError(
+                        "INSERT ... SELECT into partitioned tables is not yet supported. \
+                         Use INSERT ... VALUES with explicit timestamp values."
+                            .to_string(),
+                    ))
+                }
+            }
+        }
+        InsertBody::DefaultValues => Err(LimboError::ParseError(
+            "DEFAULT VALUES cannot be used with partitioned tables - \
+             partition column must have an explicit value"
+                .to_string(),
+        )),
+    }
+}
+
+/// Extract a timestamp value (i64 microseconds) from an expression.
+///
+/// Currently supports:
+/// - Integer literals
+/// - Negative integer literals
+///
+/// Does not support expressions, function calls, or other complex values.
+fn extract_timestamp_from_expr(expr: &Expr) -> Result<i64> {
+    match expr {
+        Expr::Literal(Literal::Numeric(num_str)) => {
+            // Parse the numeric literal
+            num_str.parse::<i64>().map_err(|_| {
+                LimboError::ParseError(format!(
+                    "Invalid timestamp value '{}' - must be an integer (microseconds since epoch)",
+                    num_str
+                ))
+            })
+        }
+        Expr::Unary(ast::UnaryOperator::Negative, inner) => {
+            // Handle negative numbers
+            if let Expr::Literal(Literal::Numeric(num_str)) = inner.as_ref() {
+                let value = num_str.parse::<i64>().map_err(|_| {
+                    LimboError::ParseError(format!("Invalid timestamp value '-{}'", num_str))
+                })?;
+                Ok(-value)
+            } else {
+                Err(LimboError::ParseError(
+                    "Partition timestamp must be a numeric literal".to_string(),
+                ))
+            }
+        }
+        _ => Err(LimboError::ParseError(format!(
+            "Partition timestamp must be a numeric literal, got: {:?}. \
+             Expressions and function calls are not supported for partition routing.",
+            expr
+        ))),
+    }
+}
 
 /// Validate anything with this insert statement that should throw an early parse error
 fn validate(
@@ -149,6 +283,8 @@ pub struct InsertEmitCtx<'a> {
     pub cdc_table: Option<(usize, Arc<BTreeTable>)>,
     /// Autoincrement sequence table info
     pub autoincrement_meta: Option<AutoincMeta>,
+    /// Database ID for INSERT (0 = main, >0 = attached database/partition)
+    pub database_id: usize,
 }
 
 impl<'a> InsertEmitCtx<'a> {
@@ -160,6 +296,7 @@ impl<'a> InsertEmitCtx<'a> {
         cdc_table: Option<(usize, Arc<BTreeTable>)>,
         num_values: usize,
         temp_table_ctx: Option<TempTableCtx>,
+        database_id: usize,
     ) -> Result<Self> {
         // allocate cursor id's for each btree index cursor we'll need to populate the indexes
         let indices = resolver.schema.get_indices(table.name.as_str());
@@ -195,6 +332,7 @@ impl<'a> InsertEmitCtx<'a> {
             cdc_table,
             num_values,
             autoincrement_meta: None,
+            database_id,
         })
     }
 }
@@ -269,6 +407,65 @@ pub fn translate_insert(
         crate::bail_parse_error!("no such table: {}", table_name);
     };
 
+    // Check if this is a partitioned table and route to correct partition
+    let partition_database_id = if let Some(partition_spec) = &btree_table.partition_spec {
+        // Table has PARTITION BY clause - check if it's registered with PartitionManager
+        if !connection.is_table_partitioned(table_name.as_str()) {
+            crate::bail_parse_error!(
+                "INSERT into partitioned table '{}' requires partition configuration. \
+                Use Connection::register_partitioned_table() to configure partitioning for column '{}'.",
+                table_name,
+                partition_spec.column.as_str()
+            );
+        }
+
+        // Route the INSERT to the correct partition
+        let timestamp = extract_partition_timestamp(
+            &body,
+            &columns,
+            &btree_table,
+            partition_spec,
+        )?;
+
+        // Ensure partition exists and is attached
+        let partition_info = connection
+            .ensure_partition(table_name.as_str(), timestamp)
+            .map_err(|e| crate::LimboError::ParseError(format!(
+                "Failed to ensure partition for timestamp {}: {}",
+                timestamp, e
+            )))?;
+
+        // Attach the partition if not already attached
+        let partition_path = std::path::PathBuf::from(&partition_info.file_path);
+        if !partition_info.attached {
+            connection
+                .attach_partition(table_name.as_str(), &partition_path)
+                .map_err(|e| crate::LimboError::ParseError(format!(
+                    "Failed to attach partition {}: {}",
+                    partition_info.db_alias, e
+                )))?;
+        }
+
+        // Get the database_id for this partition
+        let db_id = connection
+            .partition_manager
+            .read()
+            .route_insert(table_name.as_str(), timestamp)
+            .map_err(|e| crate::LimboError::ParseError(format!(
+                "Failed to route INSERT to partition: {}",
+                e
+            )))?
+            .database_id
+            .ok_or_else(|| crate::LimboError::ParseError(format!(
+                "Partition {} is not attached",
+                partition_info.db_alias
+            )))?;
+
+        Some(db_id)
+    } else {
+        None
+    };
+
     let BoundInsertResult {
         mut values,
         mut upsert_actions,
@@ -302,7 +499,7 @@ pub fn translate_insert(
             col_used_mask: ColumnUsedMask::default(),
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
-            database_id: 0,
+            database_id: partition_database_id.unwrap_or(0),
         }],
         vec![],
     );
@@ -345,6 +542,7 @@ pub fn translate_insert(
         cdc_table,
         values.len(),
         None,
+        partition_database_id.unwrap_or(0),
     )?;
 
     program = init_source_emission(
@@ -916,7 +1114,7 @@ fn translate_rows_and_open_tables(
         program.emit_insn(Insn::OpenWrite {
             cursor_id: ctx.cursor_id,
             root_page: RegisterOrLiteral::Literal(ctx.table.root_page),
-            db: 0,
+            db: ctx.database_id,
         });
 
         translate_rows_single(program, values, insertion, resolver)?;
@@ -927,7 +1125,7 @@ fn translate_rows_and_open_tables(
         program.emit_insn(Insn::OpenWrite {
             cursor_id: idx_cursor.2,
             root_page: idx_cursor.1.into(),
-            db: 0,
+            db: ctx.database_id,
         });
     }
     Ok(())
@@ -1581,13 +1779,13 @@ fn init_source_emission<'a>(
                     program.emit_insn(Insn::OpenWrite {
                         cursor_id,
                         root_page: RegisterOrLiteral::Literal(ctx.table.root_page),
-                        db: 0,
+                        db: ctx.database_id,
                     });
                 } else {
                     program.emit_insn(Insn::OpenWrite {
                         cursor_id,
                         root_page: RegisterOrLiteral::Literal(ctx.table.root_page),
-                        db: 0,
+                        db: ctx.database_id,
                     });
 
                     program.preassign_label_to_next_insn(ctx.loop_labels.loop_start);

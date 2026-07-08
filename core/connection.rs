@@ -13,7 +13,9 @@ use crate::Page;
 use crate::{
     ast, function,
     io::{MemoryIO, PlatformIO, IO},
-    match_ignore_ascii_case, parse_schema_rows, refresh_analyze_stats, translate, turso_assert,
+    match_ignore_ascii_case, parse_schema_rows,
+    partition::PartitionManager,
+    refresh_analyze_stats, translate, turso_assert,
     util::IOExt,
     vdbe, AllViewsTxState, AtomicCipherMode, AtomicSyncMode, AtomicTransactionState, BusyHandler,
     BusyHandlerCallback, CaptureDataChangesMode, CheckpointMode, CheckpointResult, CipherMode, Cmd,
@@ -89,6 +91,8 @@ pub struct Connection {
     pub(crate) fk_deferred_violations: AtomicIsize,
     /// Track when each virtual table instance is currently in transaction.
     pub(crate) vtab_txn_states: RwLock<HashSet<u64>>,
+    /// Partition manager for handling time-partitioned tables
+    pub(crate) partition_manager: RwLock<PartitionManager>,
 }
 
 // SAFETY: This needs to be audited for thread safety.
@@ -608,6 +612,230 @@ impl Connection {
 
     pub(crate) fn get_deferred_foreign_key_violations(&self) -> isize {
         self.fk_deferred_violations.load(Ordering::Acquire)
+    }
+
+    /// Register a table for partitioning.
+    ///
+    /// # Arguments
+    /// * `table_name` - Name of the table to partition
+    /// * `config` - Partition configuration
+    pub fn register_partitioned_table(
+        &self,
+        table_name: &str,
+        config: crate::partition::PartitionConfig,
+    ) -> Result<()> {
+        self.partition_manager
+            .write()
+            .register_table(table_name, config)
+            .map_err(|e| LimboError::InternalError(e.to_string()))
+    }
+
+    /// Check if a table is registered for partitioning.
+    pub fn is_table_partitioned(&self, table_name: &str) -> bool {
+        self.partition_manager.read().is_partitioned(table_name)
+    }
+
+    /// Get partition info for a table.
+    pub fn list_partitions(
+        &self,
+        table_name: &str,
+    ) -> Result<Vec<crate::partition::PartitionInfo>> {
+        self.partition_manager
+            .read()
+            .list_partitions(table_name)
+            .map_err(|e| LimboError::InternalError(e.to_string()))
+    }
+
+    /// Ensure a partition exists for the given timestamp.
+    pub fn ensure_partition(
+        &self,
+        table_name: &str,
+        timestamp_micros: i64,
+    ) -> Result<crate::partition::PartitionInfo> {
+        let mut manager = self.partition_manager.write();
+        let partition = manager
+            .ensure_partition(table_name, timestamp_micros)
+            .map_err(|e| LimboError::InternalError(e.to_string()))?;
+        Ok(partition.to_info())
+    }
+
+    /// Unregister a table from partitioning.
+    ///
+    /// This removes the partition configuration but does not delete partition files.
+    pub fn unregister_partitioned_table(&self, table_name: &str) -> Result<()> {
+        self.partition_manager
+            .write()
+            .unregister_table(table_name)
+            .map_err(|e| LimboError::InternalError(e.to_string()))
+    }
+
+    /// Attach a partition file to the connection.
+    ///
+    /// # Arguments
+    /// * `table_name` - Name of the partitioned table
+    /// * `path` - Path to the partition file
+    ///
+    /// # Returns
+    /// Information about the attached partition
+    #[cfg(feature = "fs")]
+    pub fn attach_partition(
+        &self,
+        table_name: &str,
+        path: &std::path::Path,
+    ) -> Result<crate::partition::PartitionInfo> {
+        // First, update partition manager metadata
+        let info = self
+            .partition_manager
+            .write()
+            .attach_partition(table_name, path)
+            .map_err(|e| LimboError::InternalError(e.to_string()))?;
+
+        // Then perform actual ATTACH with write support
+        let path_str = path.to_string_lossy();
+        self.attach_database_writable(&path_str, &info.db_alias)?;
+
+        // Get the database_id and update partition manager
+        let database_id = self.get_database_id(&info.db_alias);
+        if let Some(db_id) = database_id {
+            self.partition_manager
+                .write()
+                .update_partition_database_id(table_name, path, db_id);
+        }
+
+        Ok(info)
+    }
+
+    /// Attach a partition file (no-fs stub)
+    #[cfg(not(feature = "fs"))]
+    pub fn attach_partition(
+        &self,
+        _table_name: &str,
+        _path: &std::path::Path,
+    ) -> Result<crate::partition::PartitionInfo> {
+        Err(LimboError::InvalidArgument(
+            "attach_partition not available in this build (no-fs)".to_string(),
+        ))
+    }
+
+    /// Detach a partition file from the connection.
+    ///
+    /// # Arguments
+    /// * `table_name` - Name of the partitioned table
+    /// * `path` - Path to the partition file
+    #[cfg(feature = "fs")]
+    pub fn detach_partition(&self, table_name: &str, path: &std::path::Path) -> Result<()> {
+        // Get the alias before detaching from manager
+        let alias = {
+            let manager = self.partition_manager.read();
+            manager
+                .get_partition_alias(table_name, path)
+                .ok_or_else(|| {
+                    LimboError::InternalError(format!(
+                        "Partition not found: {}",
+                        path.display()
+                    ))
+                })?
+        };
+
+        // Detach the actual database
+        self.detach_database(&alias)?;
+
+        // Update partition manager metadata
+        self.partition_manager
+            .write()
+            .detach_partition(table_name, path)
+            .map_err(|e| LimboError::InternalError(e.to_string()))
+    }
+
+    /// Detach a partition file (no-fs stub)
+    #[cfg(not(feature = "fs"))]
+    pub fn detach_partition(&self, _table_name: &str, _path: &std::path::Path) -> Result<()> {
+        Err(LimboError::InvalidArgument(
+            "detach_partition not available in this build (no-fs)".to_string(),
+        ))
+    }
+
+    /// Get database ID by alias name
+    fn get_database_id(&self, alias: &str) -> Option<usize> {
+        let attached = self.attached_databases.read();
+        attached.name_to_index.get(alias).copied()
+    }
+
+    /// Get information about all attached partitions for a table.
+    pub fn get_attached_partitions(
+        &self,
+        table_name: &str,
+    ) -> Vec<crate::partition::PartitionInfo> {
+        self.partition_manager
+            .read()
+            .get_attached_partitions(table_name)
+            .into_iter()
+            .map(|p| p.to_info())
+            .collect()
+    }
+
+    /// Discover existing partition files on disk.
+    ///
+    /// Scans the filesystem for partition files matching the configured pattern.
+    ///
+    /// # Arguments
+    /// * `table_name` - Name of the partitioned table
+    ///
+    /// # Returns
+    /// List of discovered partition infos (not automatically attached)
+    pub fn discover_partitions(
+        &self,
+        table_name: &str,
+    ) -> Result<Vec<crate::partition::PartitionInfo>> {
+        self.partition_manager
+            .write()
+            .discover_partitions(table_name)
+            .map_err(|e| LimboError::InternalError(e.to_string()))
+    }
+
+    /// Route an insert to the correct partition based on timestamp.
+    ///
+    /// # Arguments
+    /// * `table_name` - Name of the partitioned table
+    /// * `timestamp_micros` - Timestamp value in microseconds
+    ///
+    /// # Returns
+    /// Information about the partition that should receive the insert
+    pub fn route_insert(
+        &self,
+        table_name: &str,
+        timestamp_micros: i64,
+    ) -> Result<crate::partition::PartitionInfo> {
+        self.partition_manager
+            .read()
+            .route_insert(table_name, timestamp_micros)
+            .map(|p| p.to_info())
+            .map_err(|e| LimboError::InternalError(e.to_string()))
+    }
+
+    /// Filter partitions by time range.
+    ///
+    /// Used for partition pruning in SELECT queries.
+    ///
+    /// # Arguments
+    /// * `table_name` - Name of the partitioned table
+    /// * `start` - Optional start of range (inclusive, microseconds)
+    /// * `end` - Optional end of range (exclusive, microseconds)
+    ///
+    /// # Returns
+    /// List of partition infos that overlap with the given range
+    pub fn filter_partitions_by_range(
+        &self,
+        table_name: &str,
+        start: Option<i64>,
+        end: Option<i64>,
+    ) -> Vec<crate::partition::PartitionInfo> {
+        self.partition_manager
+            .read()
+            .filter_by_range(table_name, start, end)
+            .into_iter()
+            .map(|p| p.to_info())
+            .collect()
     }
 
     pub fn maybe_update_schema(&self) {
@@ -1170,6 +1398,18 @@ impl Connection {
     /// Attach a database file with the given alias name
     #[cfg(feature = "fs")]
     pub(crate) fn attach_database(&self, path: &str, alias: &str) -> Result<()> {
+        self.attach_database_internal(path, alias, true)
+    }
+
+    /// Attach a database file with write support (for partitions)
+    #[cfg(feature = "fs")]
+    pub(crate) fn attach_database_writable(&self, path: &str, alias: &str) -> Result<()> {
+        self.attach_database_internal(path, alias, false)
+    }
+
+    /// Internal attach implementation
+    #[cfg(feature = "fs")]
+    fn attach_database_internal(&self, path: &str, alias: &str, read_only: bool) -> Result<()> {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
@@ -1198,8 +1438,11 @@ impl Connection {
         } else {
             Arc::new(PlatformIO::new()?)
         };
-        // FIXME: for now, only support read only attach
-        let main_db_flags = self.db.open_flags | OpenFlags::ReadOnly;
+        let main_db_flags = if read_only {
+            self.db.open_flags | OpenFlags::ReadOnly
+        } else {
+            self.db.open_flags
+        };
         let db = Self::from_uri_attached(path, db_opts, main_db_flags, io)?;
         let pager = Arc::new(db.init_pager(None)?);
         self.attached_databases.write().insert(alias, (db, pager));

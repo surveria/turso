@@ -5,10 +5,11 @@ use crate::ast::{
     FrameMode, FromClause, FunctionTail, GroupBy, Indexed, IndexedColumn, InitDeferredPred,
     InsertBody, JoinConstraint, JoinOperator, JoinType, JoinedSelectTable, LikeOperator, Limit,
     Literal, Materialized, Name, NamedColumnConstraint, NamedTableConstraint, NullsOrder,
-    OneSelect, Operator, Over, PragmaBody, PragmaValue, QualifiedName, RefAct, RefArg, ResolveType,
-    ResultColumn, Select, SelectBody, SelectTable, Set, SortOrder, SortedColumn, Stmt,
-    TableConstraint, TableOptions, TransactionType, TriggerCmd, TriggerEvent, TriggerTime, Type,
-    TypeSize, UnaryOperator, Update, Upsert, UpsertDo, UpsertIndex, Window, WindowDef, With,
+    OneSelect, Operator, Over, PartitionSpec, PragmaBody, PragmaValue, QualifiedName, RefAct,
+    RefArg, ResolveType, ResultColumn, Select, SelectBody, SelectTable, Set, SortOrder,
+    SortedColumn, Stmt, TableConstraint, TableOptions, TransactionType, TriggerCmd, TriggerEvent,
+    TriggerTime, Type, TypeSize, UnaryOperator, Update, Upsert, UpsertDo, UpsertIndex, Window,
+    WindowDef, With,
 };
 use crate::error::Error;
 use crate::lexer::{Lexer, Token};
@@ -2830,6 +2831,11 @@ impl<'a> Parser<'a> {
                     })
                 }
                 TK_ID => {
+                    // Check if this is PARTITION (which has fallback to TK_ID)
+                    // PARTITION BY should be handled separately, not as table option
+                    if tok.token_type == TK_PARTITION {
+                        return Ok(TableOptions::NONE);
+                    }
                     let tok = eat_assert!(self, TK_ID);
                     match_ignore_ascii_case!(match tok.value {
                         b"STRICT" => Ok(TableOptions::STRICT),
@@ -2858,6 +2864,21 @@ impl<'a> Parser<'a> {
         }
 
         Ok(result)
+    }
+
+    /// Parse optional PARTITION BY (column) clause
+    fn parse_partition_spec(&mut self) -> Result<Option<PartitionSpec>> {
+        match self.peek()? {
+            Some(tok) if tok.token_type == TK_PARTITION => {
+                eat_assert!(self, TK_PARTITION);
+                eat_expect!(self, TK_BY);
+                eat_expect!(self, TK_LP);
+                let column = self.parse_nm()?;
+                eat_expect!(self, TK_RP);
+                Ok(Some(PartitionSpec { column }))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn parse_create_table_args(&mut self, tbl_name: &QualifiedName) -> Result<CreateTableBody> {
@@ -2960,10 +2981,14 @@ impl<'a> Parser<'a> {
                     )));
                 }
 
+                // Parse optional PARTITION BY clause
+                let partition = self.parse_partition_spec()?;
+
                 Ok(CreateTableBody::ColumnsAndConstraints {
                     columns,
                     constraints,
                     options,
+                    partition,
                 })
             }
             _ => unreachable!(),
@@ -10193,6 +10218,53 @@ mod tests {
                         ],
                         constraints: vec![],
                         options: TableOptions::NONE,
+                        partition: None,
+                    },
+                })],
+            ),
+            // parse create table with PARTITION BY
+            (
+                b"CREATE TABLE events (id INTEGER, ts INTEGER, data TEXT) PARTITION BY (ts)".as_slice(),
+                vec![Cmd::Stmt(Stmt::CreateTable {
+                    temporary: false,
+                    if_not_exists: false,
+                    tbl_name: QualifiedName {
+                        db_name: None,
+                        name: Name::exact("events".to_owned()),
+                        alias: None,
+                    },
+                    body: CreateTableBody::ColumnsAndConstraints {
+                        columns: vec![
+                            ColumnDefinition {
+                                col_name: Name::exact("id".to_owned()),
+                                col_type: Some(Type {
+                                    name: "INTEGER".to_owned(),
+                                    size: None,
+                                }),
+                                constraints: vec![],
+                            },
+                            ColumnDefinition {
+                                col_name: Name::exact("ts".to_owned()),
+                                col_type: Some(Type {
+                                    name: "INTEGER".to_owned(),
+                                    size: None,
+                                }),
+                                constraints: vec![],
+                            },
+                            ColumnDefinition {
+                                col_name: Name::exact("data".to_owned()),
+                                col_type: Some(Type {
+                                    name: "TEXT".to_owned(),
+                                    size: None,
+                                }),
+                                constraints: vec![],
+                            },
+                        ],
+                        constraints: vec![],
+                        options: TableOptions::NONE,
+                        partition: Some(PartitionSpec {
+                            column: Name::exact("ts".to_owned()),
+                        }),
                     },
                 })],
             ),
@@ -10264,6 +10336,7 @@ mod tests {
                             },
                         ],
                         options: TableOptions::STRICT,
+                        partition: None,
                     },
                 })],
             ),
@@ -10321,6 +10394,7 @@ mod tests {
                             },
                         ],
                         options: TableOptions::WITHOUT_ROWID,
+                        partition: None,
                     },
                 })],
             ),
@@ -10359,6 +10433,7 @@ mod tests {
                             },
                         ],
                         options: TableOptions::NONE,
+                        partition: None,
                     },
                 })],
             ),
@@ -10421,6 +10496,7 @@ mod tests {
                             },
                         ],
                         options: TableOptions::NONE,
+                        partition: None,
                     },
                 })],
             ),
@@ -11708,6 +11784,7 @@ mod tests {
                         ],
                         constraints: vec![],
                         options: TableOptions::NONE,
+                        partition: None,
                     },
                 })],
             ),

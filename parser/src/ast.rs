@@ -1132,6 +1132,15 @@ pub enum AlterTableBody {
     DropColumn(Name), // TODO distinction between DROP and DROP COLUMN
 }
 
+/// Time-based partition specification for tables
+/// Used for automatic data distribution across partition files
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PartitionSpec {
+    /// Column used for partitioning (must contain timestamp values)
+    pub column: Name,
+}
+
 /// `CREATE TABLE` body
 // https://sqlite.org/lang_createtable.html
 // https://sqlite.org/syntax/create-table-stmt.html
@@ -1146,6 +1155,8 @@ pub enum CreateTableBody {
         constraints: Vec<NamedTableConstraint>,
         /// table options
         options: TableOptions,
+        /// partition specification (optional)
+        partition: Option<PartitionSpec>,
     },
     /// `AS` select
     AsSelect(Select),

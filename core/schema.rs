@@ -138,7 +138,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Deref;
 use tracing::trace;
 use turso_parser::ast::{
-    self, ColumnDefinition, Expr, InitDeferredPred, Literal, RefAct, SortOrder, TableOptions,
+    self, ColumnDefinition, Expr, InitDeferredPred, Literal, PartitionSpec, RefAct, SortOrder,
+    TableOptions,
 };
 use turso_parser::{
     ast::{Cmd, CreateTableBody, ResultColumn, Stmt},
@@ -805,8 +806,8 @@ impl Schema {
                 is_strict: false,
                 has_autoincrement: false,
                 foreign_keys: vec![],
-
                 unique_sets: vec![],
+                partition_spec: None,
             })));
 
             // Only add to schema if compatible
@@ -1531,6 +1532,8 @@ pub struct BTreeTable {
     pub has_autoincrement: bool,
     pub unique_sets: Vec<UniqueSet>,
     pub foreign_keys: Vec<Arc<ForeignKey>>,
+    /// Time-based partition specification, if this table is partitioned
+    pub partition_spec: Option<PartitionSpec>,
 }
 
 impl BTreeTable {
@@ -1732,12 +1735,15 @@ pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> R
     let is_strict: bool;
     let mut unique_sets_columns: Vec<UniqueSet> = vec![];
     let mut unique_sets_constraints: Vec<UniqueSet> = vec![];
+    let partition_spec: Option<PartitionSpec>;
     match body {
         CreateTableBody::ColumnsAndConstraints {
             columns,
             constraints,
             options,
+            partition,
         } => {
+            partition_spec = partition.clone();
             is_strict = options.contains(TableOptions::STRICT);
 
             // we need to preserve order of unique sets definition
@@ -2160,6 +2166,7 @@ pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> R
             }
             unique_sets
         },
+        partition_spec,
     })
 }
 
@@ -2608,6 +2615,7 @@ pub fn sqlite_schema_table() -> BTreeTable {
         ],
         foreign_keys: vec![],
         unique_sets: vec![],
+        partition_spec: None,
     }
 }
 
@@ -3300,6 +3308,7 @@ mod tests {
             )],
             unique_sets: vec![],
             foreign_keys: vec![],
+            partition_spec: None,
         };
 
         let result =
@@ -3501,6 +3510,32 @@ mod tests {
         assert_eq!(index.columns[0].name, "a");
         assert!(matches!(index.columns[0].order, SortOrder::Asc));
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_partition_by_creates_partition_spec() -> Result<()> {
+        let sql = r#"CREATE TABLE events (
+            id INTEGER PRIMARY KEY,
+            event_time INTEGER NOT NULL,
+            data TEXT
+        ) PARTITION BY (event_time);"#;
+        let table = BTreeTable::from_sql(sql, 0)?;
+
+        assert_eq!(table.name, "events");
+        assert!(table.partition_spec.is_some());
+        let partition_spec = table.partition_spec.as_ref().unwrap();
+        assert_eq!(partition_spec.column.as_str(), "event_time");
+        Ok(())
+    }
+
+    #[test]
+    fn test_no_partition_by_has_none_partition_spec() -> Result<()> {
+        let sql = r#"CREATE TABLE simple (id INTEGER PRIMARY KEY, name TEXT);"#;
+        let table = BTreeTable::from_sql(sql, 0)?;
+
+        assert_eq!(table.name, "simple");
+        assert!(table.partition_spec.is_none());
         Ok(())
     }
 }
