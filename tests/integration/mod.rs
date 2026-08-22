@@ -25,6 +25,7 @@ mod stmt_journal;
 mod stmt_readonly;
 mod storage;
 mod suspended_statement_checkpoint;
+mod time_partition;
 mod trigger;
 mod unreliable_io;
 mod wal;

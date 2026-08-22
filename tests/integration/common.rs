@@ -81,6 +81,20 @@ impl IO for TestIo {
     fn remove_file(&self, path: &str) -> turso_core::Result<()> {
         self.io.remove_file(path)
     }
+    fn rename_file(&self, from: &str, to: &str) -> turso_core::Result<()> {
+        self.io.rename_file(from, to)
+    }
+    fn sync_parent_directory(
+        &self,
+        path: &str,
+        completion: turso_core::Completion,
+        sync_type: turso_core::io::FileSyncType,
+    ) -> turso_core::Result<turso_core::Completion> {
+        self.io.sync_parent_directory(path, completion, sync_type)
+    }
+    fn supports_time_partition_files(&self) -> bool {
+        self.io.supports_time_partition_files()
+    }
     fn file_id(&self, path: &str) -> turso_core::Result<turso_core::io::FileId> {
         self.io.file_id(path)
     }
