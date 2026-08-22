@@ -191,6 +191,18 @@ fn upsert_index_is_affected(
     if rowid_changed {
         return Ok(true);
     }
+    // A partition-key update relocates the row to a different physical
+    // database. Even indexes whose logical keys are unchanged must delete
+    // their source-day entries and insert them in the destination day.
+    if table.btree().is_some_and(|btree| {
+        btree.partition_spec.as_ref().is_some_and(|spec| {
+            btree
+                .get_column(spec.column.as_str())
+                .is_some_and(|(column, _)| directly_changed_cols.get(column))
+        })
+    }) {
+        return Ok(true);
+    }
 
     for c in referenced_index_cols(idx, table)? {
         if directly_changed_cols.get(c) {

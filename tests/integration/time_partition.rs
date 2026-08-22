@@ -1201,6 +1201,86 @@ fn ctes_and_window_functions_treat_all_days_as_one_table() {
 }
 
 #[test]
+fn moving_a_row_between_days_keeps_every_physical_index_consistent() {
+    let db = TempDatabase::new_empty();
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE analyses(
+             id INTEGER PRIMARY KEY,
+             ts INTEGER NOT NULL,
+             camera TEXT NOT NULL,
+             external_id TEXT NOT NULL,
+             status TEXT NOT NULL,
+             UNIQUE(camera, external_id)
+         ) PARTITION BY (ts);
+         CREATE INDEX analyses_status ON analyses(status, id);
+         CREATE INDEX analyses_camera ON analyses(lower(camera), ts, id)",
+    )
+    .unwrap();
+    conn.execute(format!(
+        "INSERT INTO analyses VALUES(
+             1, {}, 'camera-a', 'remote-1', 'in_progress'
+         );
+         UPDATE analyses SET ts = {} WHERE id = 1",
+        DAY_MICROS + 1,
+        DAY_MICROS * 2 + 1,
+    ))
+    .unwrap();
+    drop(conn);
+
+    for name in ["1970-01-02.db", "1970-01-03.db"] {
+        let path = partition_directory(&db).join(name);
+        let physical = rusqlite::Connection::open(path).unwrap();
+        let integrity: String = physical
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok", "physical integrity failed for {name}");
+    }
+}
+
+#[test]
+fn upsert_that_moves_a_row_keeps_every_physical_index_consistent() {
+    let db = TempDatabase::new_empty();
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE analyses(
+             id INTEGER PRIMARY KEY,
+             ts INTEGER NOT NULL,
+             camera TEXT NOT NULL,
+             external_id TEXT NOT NULL,
+             status TEXT NOT NULL,
+             UNIQUE(camera, external_id)
+         ) PARTITION BY (ts);
+         CREATE INDEX analyses_status ON analyses(status, id)",
+    )
+    .unwrap();
+    conn.execute(format!(
+        "INSERT INTO analyses VALUES(
+             1, {}, 'camera-a', 'remote-1', 'received'
+         );
+         INSERT INTO analyses VALUES(
+             2, {}, 'camera-a', 'remote-1', 'complete'
+         )
+         ON CONFLICT(camera, external_id) DO UPDATE SET
+             ts = excluded.ts,
+             status = excluded.status",
+        DAY_MICROS + 1,
+        DAY_MICROS * 2 + 1,
+    ))
+    .unwrap();
+    drop(conn);
+
+    for name in ["1970-01-02.db", "1970-01-03.db"] {
+        let path = partition_directory(&db).join(name);
+        let physical = rusqlite::Connection::open(path).unwrap();
+        let integrity: String = physical
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok", "physical integrity failed for {name}");
+    }
+}
+
+#[test]
 fn automatic_checkpointing_keeps_a_busy_daily_wal_bounded() {
     let db = TempDatabase::new_empty();
     let conn = db.connect_limbo();

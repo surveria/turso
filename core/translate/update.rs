@@ -547,6 +547,21 @@ fn collect_indexes_to_update(
     let rowid_alias_used = set_clauses.iter().any(|set| {
         set.column_index == ROWID_SENTINEL || columns[set.column_index].is_rowid_alias()
     });
+    // An unchanged logical index key still has to move to another physical
+    // B-tree when the partition timestamp changes. SQLite's ordinary UPDATE
+    // optimization only rewrites indexes whose key columns changed, which
+    // would leave every other local index entry in the source daily file.
+    let partition_key_used = table.btree().is_some_and(|btree| {
+        btree.partition_spec.as_ref().is_some_and(|spec| {
+            btree
+                .get_column(spec.column.as_str())
+                .is_some_and(|(partition_column, _)| {
+                    set_clauses
+                        .iter()
+                        .any(|set| set.column_index == partition_column)
+                })
+        })
+    });
     let updated_cols: Option<ColumnMask> = (!rowid_alias_used)
         .then(|| set_clauses.iter().map(|set| set.column_index).try_collect())
         .transpose()?;
@@ -559,7 +574,7 @@ fn collect_indexes_to_update(
     let mut columns_to_mark_used = Vec::new();
 
     for idx in indexes {
-        let mut must_update = rowid_alias_used;
+        let mut must_update = rowid_alias_used || partition_key_used;
         let mut expression_cols_used = ColumnUsedMask::default();
 
         for col in idx.columns.iter() {
