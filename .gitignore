@@ -71,6 +71,8 @@ bisected.sql
 *.db-log
 settings.local.json
 .claude/agents/
+.claude/worktrees/
+.agent-tasks/
 .build-hash
 
 # Track empty wals for read only databases
