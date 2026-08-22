@@ -6,7 +6,7 @@
 
 use crate::{sync::Arc, Result};
 
-/// A stable boundary in a partition group commit or daily-file retirement.
+/// A stable boundary in a partition group commit or range-file retirement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PartitionTestPoint {
     /// Every participant WAL contains its uncommitted final frame.
@@ -27,9 +27,9 @@ pub enum PartitionTestPoint {
     ManifestCleared,
     /// The empty manifest was synced and cannot replay again after a crash.
     ManifestClearDurable,
-    /// A daily file was hidden from new process-local snapshots.
+    /// A range file was hidden from new process-local snapshots.
     PartitionHidden,
-    /// The daily database was renamed to its retirement tombstone.
+    /// The range database was renamed to its retirement tombstone.
     PartitionRenamed,
     /// The directory containing the retirement rename was synced.
     PartitionRetirementDurable,

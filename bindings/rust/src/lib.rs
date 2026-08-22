@@ -65,6 +65,7 @@ pub use crate::rows::{Row, Rows};
 
 // Re-export turso_core
 pub use turso_core as core;
+pub use turso_core::PartitionRange;
 
 /// Assert that a type implements both Send and Sync at compile time.
 /// Usage: assert_send_sync!(MyType);
@@ -154,6 +155,7 @@ pub struct Builder {
     enable_mvcc_passive_checkpoint: bool,
     vfs: IoBackend,
     encryption_opts: Option<turso_sdk_kit::rsapi::EncryptionOpts>,
+    time_partition_interval_micros: Option<i64>,
     io: Option<Arc<dyn turso_core::IO>>,
 }
 
@@ -175,6 +177,7 @@ impl Builder {
             enable_mvcc_passive_checkpoint: false,
             vfs: IoBackend::Default,
             encryption_opts: None,
+            time_partition_interval_micros: None,
             io: None,
         }
     }
@@ -186,6 +189,13 @@ impl Builder {
 
     pub fn with_encryption(mut self, opts: turso_sdk_kit::rsapi::EncryptionOpts) -> Self {
         self.encryption_opts = Some(opts);
+        self
+    }
+
+    /// Set the physical interval used for newly created time-partition files.
+    /// Existing files keep their original ranges.
+    pub fn time_partition_interval_micros(mut self, interval_micros: i64) -> Self {
+        self.time_partition_interval_micros = Some(interval_micros);
         self
     }
 
@@ -303,6 +313,7 @@ impl Builder {
     #[allow(unused_variables, clippy::arc_with_non_send_sync)]
     pub async fn build(self) -> Result<Database> {
         let features = self.build_features_string();
+        let time_partition_interval_micros = self.time_partition_interval_micros;
         let db =
             turso_sdk_kit::rsapi::TursoDatabase::new(turso_sdk_kit::rsapi::TursoDatabaseConfig {
                 path: self.path,
@@ -328,6 +339,9 @@ impl Builder {
                 .await
                 .map_err(TursoError::from)?;
         }
+        if let Some(interval_micros) = time_partition_interval_micros {
+            db.set_time_partition_interval_micros(interval_micros)?;
+        }
         Ok(Database { inner: db })
     }
 }
@@ -351,6 +365,18 @@ impl Database {
     pub fn connect(&self) -> Result<Connection> {
         let conn = self.inner.connect()?;
         Ok(Connection::create(conn, None))
+    }
+
+    pub fn set_time_partition_interval_micros(&self, interval_micros: i64) -> Result<()> {
+        self.inner
+            .set_time_partition_interval_micros(interval_micros)
+            .map_err(Error::from)
+    }
+
+    pub fn time_partition_interval_micros(&self) -> Result<i64> {
+        self.inner
+            .time_partition_interval_micros()
+            .map_err(Error::from)
     }
 }
 

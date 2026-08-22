@@ -1,5 +1,9 @@
 use crate::common::{ExecRows, TempDatabase};
-use turso_core::{CheckpointMode, LimboError, DAY_MICROS};
+use std::sync::Arc;
+use turso_core::{
+    CheckpointMode, Database, DatabaseOpts, EncryptionKey, EncryptionOpts, LimboError, OpenFlags,
+    PartitionRange, PlatformIO, SqliteDialect, DAY_MICROS, IO,
+};
 
 fn partition_directory(db: &TempDatabase) -> std::path::PathBuf {
     db.path.with_file_name(format!(
@@ -1281,6 +1285,87 @@ fn upsert_that_moves_a_row_keeps_every_physical_index_consistent() {
 }
 
 #[test]
+fn changing_interval_does_not_move_an_unchanged_timestamp_between_physical_files() {
+    const HOUR: i64 = 60 * 60 * 1_000_000;
+
+    let db = TempDatabase::new_empty();
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE analyses(
+             id INTEGER PRIMARY KEY,
+             ts INTEGER NOT NULL,
+             camera TEXT NOT NULL,
+             status TEXT NOT NULL
+         ) PARTITION BY (ts);
+         CREATE INDEX analyses_camera ON analyses(camera, id)",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO analyses VALUES(1, 1, 'camera-a', 'received')")
+        .unwrap();
+    conn.set_time_partition_interval_micros(HOUR).unwrap();
+    conn.execute("UPDATE analyses SET status = 'complete' WHERE id = 1")
+        .unwrap();
+
+    let rows: Vec<(i64, String)> = conn.exec_rows(
+        "SELECT id, status FROM analyses INDEXED BY analyses_camera ORDER BY camera, id",
+    );
+    assert_eq!(rows, vec![(1, "complete".to_string())]);
+    drop(conn);
+
+    let daily_path = partition_directory(&db).join("1970-01-01.db");
+    let physical = rusqlite::Connection::open(daily_path).unwrap();
+    let integrity: String = physical
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok");
+    assert!(!partition_directory(&db)
+        .join("segment-0_3600000000.db")
+        .exists());
+}
+
+#[test]
+fn changing_timestamp_after_interval_change_moves_every_physical_index() {
+    const HOUR: i64 = 60 * 60 * 1_000_000;
+
+    let db = TempDatabase::new_empty();
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE analyses(
+             id INTEGER PRIMARY KEY,
+             ts INTEGER NOT NULL,
+             camera TEXT NOT NULL,
+             status TEXT NOT NULL
+         ) PARTITION BY (ts);
+         CREATE INDEX analyses_camera ON analyses(camera, id)",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO analyses VALUES(1, 1, 'camera-a', 'received')")
+        .unwrap();
+    conn.set_time_partition_interval_micros(HOUR).unwrap();
+    conn.execute(format!(
+        "UPDATE analyses SET ts = {}, status = 'complete' WHERE id = 1",
+        HOUR + 1
+    ))
+    .unwrap();
+
+    let rows: Vec<(i64, i64)> = conn
+        .exec_rows("SELECT id, ts FROM analyses INDEXED BY analyses_camera ORDER BY camera, id");
+    assert_eq!(rows, vec![(1, HOUR + 1)]);
+    drop(conn);
+
+    for name in [
+        "1970-01-01.db".to_string(),
+        format!("segment-{HOUR}_{}.db", 2 * HOUR),
+    ] {
+        let physical = rusqlite::Connection::open(partition_directory(&db).join(&name)).unwrap();
+        let integrity: String = physical
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok", "physical integrity failed for {name}");
+    }
+}
+
+#[test]
 fn automatic_checkpointing_keeps_a_busy_daily_wal_bounded() {
     let db = TempDatabase::new_empty();
     let conn = db.connect_limbo();
@@ -1314,4 +1399,265 @@ fn automatic_checkpointing_keeps_a_busy_daily_wal_bounded() {
     let reopened = db.connect_limbo();
     let count: Vec<(i64,)> = reopened.exec_rows("SELECT count(*) FROM events");
     assert_eq!(count, vec![(2200,)]);
+}
+
+#[test]
+fn interval_changes_create_exact_ranges_without_hiding_old_files() {
+    const FIFTEEN_MINUTES: i64 = 15 * 60 * 1_000_000;
+    const HOUR: i64 = 60 * 60 * 1_000_000;
+    const MINUTE: i64 = 60 * 1_000_000;
+
+    let db = TempDatabase::new_empty();
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE events(
+            id INTEGER PRIMARY KEY,
+            ts INTEGER NOT NULL,
+            value TEXT NOT NULL UNIQUE
+         ) PARTITION BY (ts)",
+    )
+    .unwrap();
+
+    conn.execute("INSERT INTO events VALUES(1, 1, 'daily')")
+        .unwrap();
+    conn.set_time_partition_interval_micros(FIFTEEN_MINUTES)
+        .unwrap();
+    conn.execute("INSERT INTO events VALUES(2, 2, 'quarter-hour')")
+        .unwrap();
+    conn.set_time_partition_interval_micros(HOUR).unwrap();
+    conn.execute("INSERT INTO events VALUES(3, 3, 'hour')")
+        .unwrap();
+    conn.set_time_partition_interval_micros(MINUTE).unwrap();
+    conn.execute("INSERT INTO events VALUES(4, 4, 'minute')")
+        .unwrap();
+
+    assert_eq!(conn.time_partition_interval_micros(), MINUTE);
+    assert_eq!(
+        conn.time_partitions().unwrap(),
+        vec![
+            PartitionRange {
+                start: 0,
+                end: MINUTE,
+            },
+            PartitionRange {
+                start: 0,
+                end: FIFTEEN_MINUTES,
+            },
+            PartitionRange {
+                start: 0,
+                end: HOUR,
+            },
+            PartitionRange {
+                start: 0,
+                end: DAY_MICROS,
+            },
+        ]
+    );
+    let rows: Vec<(i64, String)> = conn.exec_rows("SELECT id, value FROM events ORDER BY id");
+    assert_eq!(
+        rows,
+        vec![
+            (1, "daily".to_string()),
+            (2, "quarter-hour".to_string()),
+            (3, "hour".to_string()),
+            (4, "minute".to_string()),
+        ]
+    );
+
+    let duplicate = conn
+        .execute("INSERT INTO events VALUES(1, 5, 'duplicate-rowid')")
+        .unwrap_err();
+    assert!(duplicate.to_string().contains("UNIQUE constraint failed"));
+
+    conn.execute("UPDATE events SET value = 'updated' WHERE id = 1")
+        .unwrap();
+    conn.execute("DELETE FROM events WHERE id = 3").unwrap();
+    let rows: Vec<(i64, String)> = conn.exec_rows("SELECT id, value FROM events ORDER BY id");
+    assert_eq!(
+        rows,
+        vec![
+            (1, "updated".to_string()),
+            (2, "quarter-hour".to_string()),
+            (4, "minute".to_string()),
+        ]
+    );
+
+    conn.execute("BEGIN").unwrap();
+    let _: Vec<(i64,)> = conn.exec_rows("SELECT id FROM events");
+    assert!(matches!(
+        conn.set_time_partition_interval_micros(HOUR),
+        Err(LimboError::Busy)
+    ));
+    conn.execute("ROLLBACK").unwrap();
+    assert!(conn.set_time_partition_interval_micros(0).is_err());
+
+    let ambiguous = conn.delete_time_partition(1).unwrap_err();
+    assert!(ambiguous
+        .to_string()
+        .contains("multiple time partitions contain timestamp"));
+    conn.delete_time_partition_range(PartitionRange {
+        start: 0,
+        end: FIFTEEN_MINUTES,
+    })
+    .unwrap();
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT id FROM events ORDER BY id");
+    assert_eq!(rows, vec![(1,), (4,)]);
+
+    let directory = partition_directory(&db);
+    let mut names: Vec<_> = std::fs::read_dir(directory)
+        .unwrap()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            entry
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "db")
+                .then(|| entry.file_name().to_string_lossy().into_owned())
+        })
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "1970-01-01.db",
+            "segment-0_3600000000.db",
+            "segment-0_60000000.db",
+        ]
+    );
+
+    let path = db.path.clone();
+    drop(conn);
+    drop(db);
+    let reopened = TempDatabase::new_with_existent(&path);
+    let reopened = reopened.connect_limbo();
+    let rows: Vec<(i64, String)> = reopened.exec_rows("SELECT id, value FROM events ORDER BY id");
+    assert_eq!(
+        rows,
+        vec![(1, "updated".to_string()), (4, "minute".to_string())]
+    );
+}
+
+const PARTITION_ENCRYPTION_KEY: &str =
+    "b1bbfda4f589dc9daaf004fe21111e00dc00c98237102f5c7002a5669fc76327";
+type EncryptedPartitionDatabase = (Arc<dyn IO>, Arc<Database>, Arc<turso_core::Connection>);
+
+fn open_encrypted_partition_database(
+    path: &std::path::Path,
+    key: &str,
+) -> turso_core::Result<EncryptedPartitionDatabase> {
+    let io: Arc<dyn IO> = Arc::new(PlatformIO::new()?);
+    let db = Database::open_file_with_flags(
+        io.clone(),
+        path.to_str().unwrap(),
+        OpenFlags::default(),
+        DatabaseOpts::new().with_encryption(true),
+        Some(EncryptionOpts {
+            cipher: "aegis256".to_string(),
+            hexkey: key.to_string(),
+        }),
+        Arc::new(SqliteDialect),
+    )?;
+    let connection = db.connect_with_encryption(Some(EncryptionKey::from_hex_string(key)?))?;
+    Ok((io, db, connection))
+}
+
+#[test]
+fn encryption_covers_every_interval_file_and_survives_reopen() {
+    const FIFTEEN_MINUTES: i64 = 15 * 60 * 1_000_000;
+    const SECRET: &str = "partition-secret-payload-5f1c9b";
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("encrypted.db");
+    let (io, db, conn) =
+        open_encrypted_partition_database(&path, PARTITION_ENCRYPTION_KEY).unwrap();
+    conn.execute("PRAGMA page_size = 8192").unwrap();
+    conn.execute(
+        "CREATE TABLE events(
+            id INTEGER PRIMARY KEY,
+            ts INTEGER NOT NULL,
+            payload TEXT NOT NULL
+         ) PARTITION BY (ts);
+         CREATE TABLE recorder_state(id INTEGER PRIMARY KEY, value TEXT NOT NULL)",
+    )
+    .unwrap();
+    conn.execute(format!("INSERT INTO events VALUES(1, 1, '{SECRET}-daily')"))
+        .unwrap();
+    conn.set_time_partition_interval_micros(FIFTEEN_MINUTES)
+        .unwrap();
+    conn.execute(format!(
+        "INSERT INTO events VALUES(2, 2, '{SECRET}-quarter-hour')"
+    ))
+    .unwrap();
+    conn.execute(format!(
+        "INSERT INTO events VALUES(3, {}, '{SECRET}-next-quarter-hour')",
+        FIFTEEN_MINUTES + 1
+    ))
+    .unwrap();
+    conn.execute(format!(
+        "BEGIN;
+         UPDATE events SET payload = '{SECRET}-daily-updated' WHERE id = 1;
+         UPDATE events SET payload = '{SECRET}-next-updated' WHERE id = 3;
+         INSERT INTO recorder_state VALUES(1, '{SECRET}-main');
+         COMMIT"
+    ))
+    .unwrap();
+    for completion in conn.cacheflush().unwrap() {
+        io.wait_for_completion(completion).unwrap();
+    }
+
+    drop(conn);
+    drop(db);
+    drop(io);
+
+    let partition_directory = path.with_file_name("encrypted.db.partitions");
+    let mut files = vec![path.clone(), path.with_extension("db-wal")];
+    files.extend(
+        std::fs::read_dir(&partition_directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file()),
+    );
+    let files: Vec<_> = files.into_iter().filter(|file| file.exists()).collect();
+    assert!(
+        files.iter().any(|file| file
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().ends_with("-wal"))),
+        "encryption test did not inspect a WAL file"
+    );
+    for file in &files {
+        let bytes = std::fs::read(file).unwrap();
+        assert!(
+            !bytes
+                .windows(SECRET.len())
+                .any(|window| window == SECRET.as_bytes()),
+            "plaintext leaked into {}",
+            file.display()
+        );
+        if file.extension().is_some_and(|extension| extension == "db") {
+            assert!(
+                bytes.starts_with(b"Turso"),
+                "{} does not have an encrypted database header",
+                file.display()
+            );
+        }
+    }
+
+    let (_io, db, conn) =
+        open_encrypted_partition_database(&path, PARTITION_ENCRYPTION_KEY).unwrap();
+    let rows: Vec<(i64, String)> = conn.exec_rows("SELECT id, payload FROM events ORDER BY id");
+    assert_eq!(
+        rows,
+        vec![
+            (1, format!("{SECRET}-daily-updated")),
+            (2, format!("{SECRET}-quarter-hour")),
+            (3, format!("{SECRET}-next-updated")),
+        ]
+    );
+    let main: Vec<(String,)> = conn.exec_rows("SELECT value FROM recorder_state");
+    assert_eq!(main, vec![(format!("{SECRET}-main"),)]);
+    drop(conn);
+    drop(db);
+
+    let wrong_key = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+    assert!(open_encrypted_partition_database(&path, wrong_key).is_err());
 }

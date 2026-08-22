@@ -550,7 +550,7 @@ fn collect_indexes_to_update(
     // An unchanged logical index key still has to move to another physical
     // B-tree when the partition timestamp changes. SQLite's ordinary UPDATE
     // optimization only rewrites indexes whose key columns changed, which
-    // would leave every other local index entry in the source daily file.
+    // would leave every other local index entry in the source range file.
     let partition_key_used = table.btree().is_some_and(|btree| {
         btree.partition_spec.as_ref().is_some_and(|spec| {
             btree

@@ -1,8 +1,11 @@
-# Native daily table partitions
+# Native time-partitioned tables
 
 Native time partitions keep one logical database interface while storing table
-rows in ordinary SQLite database files grouped by UTC day. Every partitioned
-table in the logical database shares the same file for a given day.
+rows in ordinary SQLite database files grouped by exact half-open timestamp
+ranges. Every partitioned table in the logical database shares the same file
+for a given range. The default interval is one UTC day, but applications may
+select any positive number of microseconds and change it while the database is
+running.
 
 ```sql
 CREATE TABLE events (
@@ -15,20 +18,63 @@ CREATE TABLE events (
 
 The partition column is an integer Unix timestamp in microseconds. It must have
 INTEGER affinity and be `NOT NULL`; an `INTEGER PRIMARY KEY` may itself be the
-partition column. Negative timestamps use days before the Unix epoch. Files use
-UTC names such as `<database>.partitions/2026-08-21.db`.
+partition column. Negative timestamps are supported. Legacy UTC-day files keep
+readable names such as `<database>.partitions/2026-08-21.db`. Other intervals
+encode their exact range, for example
+`<database>.partitions/segment-0_900000000.db` for `[0, 900000000)`.
+
+Configure an initial interval through the Rust builder, then change it through
+the database or connection API:
+
+```rust,ignore
+const FIFTEEN_MINUTES: i64 = 15 * 60 * 1_000_000;
+const HOUR: i64 = 60 * 60 * 1_000_000;
+
+let db = turso::Builder::new_local("plugin.db")
+    .time_partition_interval_micros(FIFTEEN_MINUTES)
+    .build()
+    .await?;
+let connection = db.connect()?;
+connection.set_time_partition_interval_micros(HOUR)?;
+```
+
+Encryption is configured on the same builder before the first connection. Load
+the key from recorder-managed secret storage rather than embedding it in source:
+
+```rust,ignore
+let db = turso::Builder::new_local("plugin.db")
+    .experimental_encryption(true)
+    .with_encryption(turso::EncryptionOpts {
+        cipher: "aegis256".to_owned(),
+        hexkey: load_plugin_database_key()?,
+    })
+    .time_partition_interval_micros(FIFTEEN_MINUTES)
+    .build()
+    .await?;
+```
+
+The interval is runtime configuration rather than database contents. Recorder
+configuration must therefore apply the selected value on every open. A change
+only controls newly routed writes. Existing files retain their exact ranges
+and remain part of all logical queries; no rewrite or rename is performed. A
+change can create overlapping historical and current ranges, including ranges
+with the same start, and the catalog identifies them by the complete
+`[start, end)` pair. Updating other columns without changing the timestamp keeps
+the row in its existing range. Changing the timestamp routes the row using the
+current interval and moves all of its physical index entries with it.
 
 `SELECT`, `INSERT`, `UPDATE`, `DELETE`, indexes, triggers, foreign keys,
 savepoints, `RETURNING`, and explicit transactions continue to operate on the
-logical table. Updating the partition timestamp moves the row between daily
-files. Rowids and unique indexes are checked across every visible day, not only
-inside the target file. Tables and indexes added later are reconciled into all
-daily databases when they are next opened. `Connection::cacheflush()` flushes
-the main pager and every daily pager already opened by that connection.
+logical table. Updating the partition timestamp moves the row between physical
+range files. Rowids and unique indexes are checked across every visible range,
+not only inside the target file. Tables and indexes added later are reconciled
+into all physical databases when they are next opened.
+`Connection::cacheflush()` flushes the main pager and every partition pager
+already opened by that connection.
 
 ## Transactions and recovery
 
-A transaction may update the main database and several daily files. Each WAL is
+A transaction may update the main database and several range files. Each WAL is
 first synced without a commit marker. A database-level commit manifest is then
 written to a temporary file, synced, atomically renamed into place, and followed
 by a parent-directory sync. Only then are all participant WAL commit frames
@@ -36,45 +82,54 @@ published. Database open discards an incomplete temp file and replays a
 surviving published manifest before ordinary WAL recovery. This gives one
 durable commit decision across all files.
 
-Daily database files contain an identity-and-range marker. A same-named SQLite
-file without the marker, or with a marker for another logical database or day,
-is rejected before its schema is changed.
+Physical range files contain an identity-and-range marker. A same-named SQLite
+file without the marker, or with a marker for another logical database or
+range, is rejected before its schema is changed.
 
 ## Retention
 
 Rust callers can inspect `Connection::time_partitions()` and request retention
-with `Connection::delete_time_partition(timestamp_micros)`. The first request
-hides that day from new transactions. It returns `Busy` while an older statement
-or transaction still has the file pinned; retrying after that work finishes
+with `Connection::delete_time_partition(timestamp_micros)`. If interval changes
+leave more than one range containing that timestamp, the timestamp form fails
+as ambiguous and the caller must use
+`Connection::delete_time_partition_range(range)`. The first request hides that
+range from new transactions. It returns `Busy` while an older statement or
+transaction still has the file pinned; retrying after that work finishes
 renames and directory-syncs a tombstone, removes the database and WAL sidecars,
-and completes catalog removal. A transaction that pinned the day before the
+and completes catalog removal. A transaction that pinned the range before the
 request is allowed to finish.
 
-Removing a daily `.db` file externally is detected when the next partitioned
+Removing a physical `.db` file externally is detected when the next partitioned
 cursor refreshes the directory. Orphaned WAL/SHM files are removed, and a later
-insert for that day creates a clean database again.
+insert for that exact current range creates a clean database again.
 
 ## Current boundaries
 
-Native time partitions currently require a file-backed, unencrypted WAL
-database on a Unix host-filesystem IO backend with durable parent-directory
-sync; Windows, custom, and in-memory VFS backends are rejected. They reject
-MVCC, multiprocess WAL,
-`WITHOUT ROWID`, custom index methods, partitioned tables outside `main`, and a
-transaction that also writes a persistent attached database. `ALTER TABLE` on
-a partitioned table is rejected until a crash-safe distributed schema migration
-is available. TEMP writes may share the transaction because TEMP data is not
-durable.
+Native time partitions currently require a file-backed WAL database on a Unix
+host-filesystem IO backend with durable parent-directory sync; Windows, custom,
+and in-memory VFS backends are rejected. Built-in AES-GCM and AEGIS page
+encryption is supported and inherited by every physical database and WAL. The
+cipher and key must be supplied when the logical database is opened. Database
+page contents and WAL page payloads are encrypted and authenticated; file names,
+range boundaries, file headers, and group-commit manifest metadata are not
+secret. External page codecs remain unsupported. Time partitions also reject
+MVCC, multiprocess WAL, `WITHOUT ROWID`, custom index methods, partitioned
+tables outside `main`, and a transaction that also writes a persistent attached
+database. `ALTER TABLE` on a partitioned table is rejected until a crash-safe
+distributed schema migration is available. TEMP writes may share the
+transaction because TEMP data is not durable.
 
 `VACUUM`, `VACUUM INTO`, explicit WAL checkpoints, `PRAGMA integrity_check`,
 and `PRAGMA quick_check` currently fail closed when the main schema contains a
 partitioned table. Their ordinary single-file implementations cannot yet
-rebuild, checkpoint, or verify every daily database, and returning a partial
-result would be unsafe. Daily WALs still use automatic passive checkpoints.
+rebuild, checkpoint, or verify every physical range database, and returning a
+partial result would be unsafe. Partition WALs still use automatic passive
+checkpoints.
 
-The journal mode cannot be changed and encryption cannot be enabled while a
-partitioned table exists. Drop all partitioned tables before changing either
-storage mode.
+The journal mode and encryption settings cannot be changed while a partitioned
+table exists. Configure encryption while opening the logical database, before
+creating partitioned tables. Drop all partitioned tables before converting an
+existing plaintext database to encrypted storage or changing its cipher.
 
 Coordination between logical readers and writers is process-local. Applications
 must use one `Database` instance per logical database and must not open the same
@@ -82,16 +137,17 @@ files from another process. The current access gate favors correctness and may
 serialize a partition writer with partition readers; recorder deployments
 should measure this limit under their expected query load.
 
-The daily-file marker currently includes the canonical path of the main
+The range-file marker currently includes the canonical path of the main
 database. Move or restore the main database and its partition directory only to
 the same canonical path. A stable database identifier is required before
 arbitrary relocation can be supported safely.
 
 The partition directory is currently fixed at `<database>.partitions`. Commit
-recovery accepts only the explicitly configured main WAL and date-named WALs in
-that directory, so an untrusted manifest cannot redirect recovery writes to an
-unrelated file. The entire directory is reserved for the partition engine;
-attempting to expose one of its files through SQL `ATTACH` is rejected.
+recovery accepts only the explicitly configured main WAL and strictly parsed
+date or exact-range WAL names in that directory, so an untrusted manifest cannot
+redirect recovery writes to an unrelated file. The entire directory is reserved
+for the partition engine; attempting to expose one of its files through SQL
+`ATTACH` is rejected.
 
 ## Production-readiness checks
 

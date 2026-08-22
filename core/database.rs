@@ -428,7 +428,7 @@ pub struct OpenDbAsyncState {
     building_db: Option<Database>,
     /// Sub state machine for `header_validation`, driven in ValidatingHeader.
     header_validation_state: HeaderValidationState,
-    /// Open-time recovery for a logical commit spanning daily database files.
+    /// Open-time recovery for a logical commit spanning time-range database files.
     partition_commit_recovery: Option<crate::partition::commit::ManifestRecovery>,
     /// The dedicated bootstrap connection used by `BootstrapMvStore`, held
     /// across yields from `MvStore::bootstrap_nonblock`.
@@ -565,7 +565,7 @@ pub struct Database<A: alloc::ConcurrentAllocator = alloc::DynAllocator> {
     /// Shared catalog for every time-partitioned table in this logical database.
     pub(crate) partition_catalog: crate::partition::PartitionCatalog,
     pub(crate) partition_access: Arc<crate::partition::PartitionAccess>,
-    /// Weak connection registry used only to close daily-file handles before a
+    /// Weak connection registry used only to close time-range handles before a
     /// partition is physically removed. It does not keep connections alive.
     pub(crate) partition_connections: Mutex<Vec<Weak<Connection>>>,
     /// Exact crash and failure boundaries used by the standalone readiness
@@ -3247,7 +3247,7 @@ impl Database {
         self.opts.enable_without_rowid
     }
 
-    /// Return the daily ranges currently visible to new transactions.
+    /// Return the exact physical ranges currently visible to new transactions.
     pub fn time_partitions(&self) -> Result<Vec<crate::partition::PartitionRange>> {
         #[cfg(feature = "fs")]
         self.partition_catalog.rescan_files()?;
@@ -3257,6 +3257,21 @@ impl Database {
             .into_iter()
             .map(|descriptor| descriptor.range())
             .collect())
+    }
+
+    /// Return the interval used to route newly written timestamps.
+    pub fn time_partition_interval_micros(&self) -> i64 {
+        self.partition_catalog.interval_micros()
+    }
+
+    /// Change the interval used for new physical files. Existing files keep
+    /// their exact ranges and remain visible to every logical query.
+    pub fn set_time_partition_interval_micros(&self, interval_micros: i64) -> Result<()> {
+        let _guard = self
+            .partition_access
+            .try_acquire(true)
+            .ok_or(LimboError::Busy)?;
+        self.partition_catalog.set_interval_micros(interval_micros)
     }
 
     /// Install or remove the exact-boundary hook used by the standalone
@@ -3285,9 +3300,9 @@ impl Database {
         Ok(())
     }
 
-    /// Remove the UTC-day file containing `timestamp_micros`.
+    /// Remove the one physical range containing `timestamp_micros`.
     ///
-    /// The first call hides the day from new transactions. If an older
+    /// The first call hides the range from new transactions. If an older
     /// statement or transaction still pins it, this returns `Busy`; retrying
     /// after that work finishes completes the physical removal.
     #[cfg(feature = "fs")]
@@ -3298,6 +3313,25 @@ impl Database {
         let descriptor = self
             .partition_catalog
             .begin_retire_timestamp(timestamp_micros)?;
+        self.delete_time_partition_descriptor(descriptor)
+    }
+
+    /// Remove one exact physical time range. This remains unambiguous after
+    /// interval changes create overlapping historical and current ranges.
+    #[cfg(feature = "fs")]
+    pub fn delete_time_partition_range(
+        &self,
+        range: crate::partition::PartitionRange,
+    ) -> Result<crate::partition::PartitionRange> {
+        let descriptor = self.partition_catalog.begin_retire_range(range)?;
+        self.delete_time_partition_descriptor(descriptor)
+    }
+
+    #[cfg(feature = "fs")]
+    fn delete_time_partition_descriptor(
+        &self,
+        descriptor: Arc<crate::partition::PartitionDescriptor>,
+    ) -> Result<crate::partition::PartitionRange> {
         #[cfg(feature = "test_helper")]
         self.reach_partition_test_point(crate::partition::PartitionTestPoint::PartitionHidden)?;
         if descriptor.lease_count() != 0 {
@@ -3321,7 +3355,7 @@ impl Database {
             if let Some(handle) = connection
                 .partition_handles
                 .read()
-                .get(&descriptor.range().start)
+                .get(&descriptor.range())
                 .filter(|handle| Arc::ptr_eq(&handle.descriptor, &descriptor))
             {
                 if handle.pager.holds_read_lock() || handle.pager.holds_write_lock() {
@@ -3334,7 +3368,7 @@ impl Database {
             let removed = connection
                 .partition_handles
                 .write()
-                .remove(&descriptor.range().start);
+                .remove(&descriptor.range());
             if let Some(handle) = removed {
                 if Arc::ptr_eq(&handle.descriptor, &descriptor) {
                     removed_handles.push(handle);
@@ -3342,7 +3376,7 @@ impl Database {
                     connection
                         .partition_handles
                         .write()
-                        .insert(descriptor.range().start, handle);
+                        .insert(descriptor.range(), handle);
                 }
             }
         }
@@ -3401,8 +3435,7 @@ impl Database {
         )?;
         self.io.wait_for_completion(directory_sync)?;
 
-        self.partition_catalog
-            .finish_retire(descriptor.range().start)?;
+        self.partition_catalog.finish_retire(descriptor.range())?;
         #[cfg(feature = "test_helper")]
         self.reach_partition_test_point(
             crate::partition::PartitionTestPoint::PartitionRetirementFinished,

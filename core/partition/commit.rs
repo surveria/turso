@@ -1,4 +1,4 @@
-//! Crash-safe commit coordination for one logical database spread over daily
+//! Crash-safe commit coordination for one logical database spread over time-range
 //! SQLite database files.
 //!
 //! Participant WALs first persist frames without a commit marker. A small
@@ -1213,7 +1213,7 @@ impl ManifestRecovery {
 
 /// A commit manifest is ordinary database-adjacent input, not an authority to
 /// write arbitrary files. The main WAL may use the explicit path supplied by
-/// the open options; every daily WAL must have the exact path that the native
+/// the open options; every partition WAL must have the exact path that the native
 /// default layout derives from the logical database path.
 fn validate_recovery_paths(
     database_path: &str,
@@ -1231,11 +1231,8 @@ fn validate_recovery_paths(
             && path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .and_then(|name| name.strip_suffix(".db-wal"))
-                .is_some_and(|date| {
-                    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
-                        .is_ok_and(|parsed| parsed.format("%Y-%m-%d").to_string() == date)
-                });
+                .and_then(|name| name.strip_suffix("-wal"))
+                .is_some_and(|name| super::parse_partition_database_file_name(name).is_some());
         if !is_main && !is_daily {
             return Err(LimboError::Corrupt(format!(
                 "time partition commit manifest contains a WAL path outside the logical database: '{}'",
@@ -1548,6 +1545,25 @@ mod tests {
         let entries = vec![entry("main.db.partitions/2026-08-21.db-wal", 4096, 32)];
         let decoded = parse_manifest(&encode_manifest(&entries).unwrap()).unwrap();
         validate_recovery_paths("main.db", "main.db-wal", &decoded).unwrap();
+
+        let entries = vec![entry(
+            "main.db.partitions/segment-0_900000000.db-wal",
+            4096,
+            32,
+        )];
+        let decoded = parse_manifest(&encode_manifest(&entries).unwrap()).unwrap();
+        validate_recovery_paths("main.db", "main.db-wal", &decoded).unwrap();
+
+        let entries = vec![entry(
+            "main.db.partitions/segment-00_900000000.db-wal",
+            4096,
+            32,
+        )];
+        let decoded = parse_manifest(&encode_manifest(&entries).unwrap()).unwrap();
+        assert!(matches!(
+            validate_recovery_paths("main.db", "main.db-wal", &decoded),
+            Err(LimboError::Corrupt(_))
+        ));
 
         let custom_main = vec![entry("custom/main.wal", 4096, 32)];
         let decoded = parse_manifest(&encode_manifest(&custom_main).unwrap()).unwrap();

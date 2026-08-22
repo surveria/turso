@@ -1,5 +1,6 @@
 use super::{
-    PartitionDescriptor, PartitionKeySource, PartitionLease, PartitionOpenState, PartitionedTable,
+    PartitionDescriptor, PartitionKeySource, PartitionLease, PartitionOpenState, PartitionRange,
+    PartitionedTable,
 };
 use crate::numeric::Numeric;
 use crate::schema::{BTreeTable, Index};
@@ -15,7 +16,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 struct ChildCursor {
-    range_start: i64,
+    range: PartitionRange,
     _lease: PartitionLease,
     handle: Arc<super::PartitionHandle>,
     cursor: Box<dyn CursorTrait>,
@@ -67,7 +68,7 @@ enum InsertPhase {
 }
 
 /// A native logical B-tree cursor whose children are ordinary B-trees in one
-/// physical database per UTC day. The VDBE still sees one cursor, so triggers,
+/// physical database per configured time range. The VDBE still sees one cursor, so triggers,
 /// constraints, rowid generation, UPDATE and DELETE keep their normal paths.
 pub(crate) struct PartitionedCursor {
     connection: Arc<Connection>,
@@ -78,7 +79,7 @@ pub(crate) struct PartitionedCursor {
     root_page: i64,
     index_info: Arc<IndexInfo>,
     initial_descriptors: Vec<Arc<PartitionDescriptor>>,
-    initial_leases: BTreeMap<i64, PartitionLease>,
+    initial_leases: BTreeMap<PartitionRange, PartitionLease>,
     initialize_next: usize,
     initialized: bool,
     pending_child: Option<PendingChild>,
@@ -98,7 +99,7 @@ pub(crate) struct PartitionedCursor {
     linear: Option<LinearKind>,
     linear_next: usize,
     linear_total: usize,
-    insert_range_start: Option<i64>,
+    insert_range: Option<PartitionRange>,
     insert_phase: InsertPhase,
 }
 
@@ -193,12 +194,12 @@ impl PartitionedCursor {
         connection.ensure_partition_access(write)?;
         let initial_descriptors = connection.partition_descriptors_for_cursor()?;
         // Pin the complete statement snapshot before the cursor can yield while
-        // opening its first daily database. Deletion may hide a day from newer
+        // opening its first range database. Deletion may hide a range from newer
         // statements, but it must not interrupt this cursor halfway through.
         let mut initial_leases = BTreeMap::new();
         for descriptor in &initial_descriptors {
             initial_leases.insert(
-                descriptor.range().start,
+                descriptor.range(),
                 connection.acquire_partition_lease(descriptor)?,
             );
         }
@@ -229,7 +230,7 @@ impl PartitionedCursor {
             linear: None,
             linear_next: 0,
             linear_total: 0,
-            insert_range_start: None,
+            insert_range: None,
             insert_phase: InsertPhase::CheckOldRow,
         })
     }
@@ -251,14 +252,14 @@ impl PartitionedCursor {
         if let Some(position) = self
             .children
             .iter()
-            .position(|child| child.range_start == descriptor.range().start)
+            .position(|child| child.range == descriptor.range())
         {
             return Ok(IOResult::Done(position));
         }
         if self.pending_child.is_none() {
             let lease = self
                 .initial_leases
-                .remove(&descriptor.range().start)
+                .remove(&descriptor.range())
                 .map(Ok)
                 .unwrap_or_else(|| self.connection.acquire_partition_lease(&descriptor))?;
             self.pending_child = Some(PendingChild {
@@ -272,9 +273,9 @@ impl PartitionedCursor {
             .pending_child
             .as_mut()
             .expect("pending partition child was initialized");
-        if pending.descriptor.range().start != descriptor.range().start {
+        if pending.descriptor.range() != descriptor.range() {
             return Err(LimboError::InternalError(
-                "partition cursor attempted to open two daily files concurrently".to_string(),
+                "partition cursor attempted to open two range files concurrently".to_string(),
             ));
         }
         if pending.handle.is_none() {
@@ -293,7 +294,7 @@ impl PartitionedCursor {
             .get_btree_table(&self.table.name)
             .ok_or_else(|| {
                 LimboError::Corrupt(format!(
-                    "daily database '{}' is missing table '{}'",
+                    "time-range database '{}' is missing table '{}'",
                     descriptor.path().display(),
                     self.table.name
                 ))
@@ -303,7 +304,7 @@ impl PartitionedCursor {
                 .get_index(&self.table.name, &index.name)
                 .ok_or_else(|| {
                     LimboError::Corrupt(format!(
-                        "daily database '{}' is missing index '{}'",
+                        "time-range database '{}' is missing index '{}'",
                         descriptor.path().display(),
                         index.name
                     ))
@@ -341,25 +342,23 @@ impl PartitionedCursor {
             .pending_child
             .take()
             .expect("completed pending child exists");
-        let current_range = self
-            .current
-            .map(|current| self.children[current].range_start);
+        let current_range = self.current.map(|current| self.children[current].range);
         self.children.push(ChildCursor {
-            range_start: descriptor.range().start,
+            range: descriptor.range(),
             _lease: pending.lease,
             handle,
             cursor,
         });
-        self.children.sort_by_key(|child| child.range_start);
+        self.children.sort_by_key(|child| child.range);
         self.current = current_range.and_then(|range_start| {
             self.children
                 .iter()
-                .position(|child| child.range_start == range_start)
+                .position(|child| child.range == range_start)
         });
         let position = self
             .children
             .iter()
-            .position(|child| child.range_start == descriptor.range().start)
+            .position(|child| child.range == descriptor.range())
             .expect("inserted partition child is present");
         Ok(IOResult::Done(position))
     }
@@ -554,18 +553,18 @@ impl PartitionedCursor {
         if let Some(descriptor) = self
             .children
             .iter()
-            .find(|child| child.range_start == range.start)
+            .find(|child| child.range == range)
             .map(|child| child.handle.descriptor.clone())
             .or_else(|| {
                 self.pending_child
                     .as_ref()
-                    .filter(|pending| pending.descriptor.range().start == range.start)
+                    .filter(|pending| pending.descriptor.range() == range)
                     .map(|pending| pending.descriptor.clone())
             })
             .or_else(|| {
                 self.initial_descriptors
                     .iter()
-                    .find(|descriptor| descriptor.range().start == range.start)
+                    .find(|descriptor| descriptor.range() == range)
                     .cloned()
             })
         {
@@ -617,14 +616,81 @@ impl PartitionedCursor {
         self.linear_total = 0;
     }
 
-    fn remember_current_route(&self, rowid: i64) {
-        if let Some(current) = self.current {
-            self.connection.remember_partition_route(
-                &self.table.name,
-                rowid,
-                self.children[current].range_start,
-            );
+    fn current_table_timestamp(
+        &mut self,
+        current: usize,
+        rowid: i64,
+    ) -> Result<IOResult<Option<i64>>> {
+        if self.index.is_some() {
+            return Ok(IOResult::Done(None));
         }
+        let timestamp = match self.metadata.partition_key_source {
+            PartitionKeySource::Rowid => rowid,
+            PartitionKeySource::RecordColumn(column) => {
+                let Some(record) = crate::return_if_io!(self.children[current].cursor.record())
+                else {
+                    return Ok(IOResult::Done(None));
+                };
+                match record.get_value_opt(column) {
+                    Some(ValueRef::Numeric(Numeric::Integer(timestamp))) => timestamp,
+                    Some(value) => {
+                        return Err(LimboError::Corrupt(format!(
+                            "partition column '{}' of table '{}' contains {value}",
+                            self.metadata.partition_column, self.table.name,
+                        )))
+                    }
+                    None => {
+                        return Err(LimboError::Corrupt(format!(
+                            "partition column '{}' of table '{}' is missing",
+                            self.metadata.partition_column, self.table.name,
+                        )))
+                    }
+                }
+            }
+        };
+        Ok(IOResult::Done(Some(timestamp)))
+    }
+
+    fn remember_current_route(&mut self, rowid: i64) -> Result<IOResult<()>> {
+        let Some(current) = self.current else {
+            return Ok(IOResult::Done(()));
+        };
+        let range = self.children[current].range;
+        if let Some(timestamp) = crate::return_if_io!(self.current_table_timestamp(current, rowid))
+        {
+            self.connection
+                .remember_partition_route(&self.table.name, rowid, range, timestamp);
+        } else {
+            self.connection
+                .remember_partition_range(&self.table.name, rowid, range);
+        }
+        Ok(IOResult::Done(()))
+    }
+
+    fn descriptor_for_unchanged_table_row(
+        &mut self,
+        key: &BTreeKey<'_>,
+        timestamp: i64,
+    ) -> Result<IOResult<Option<Arc<PartitionDescriptor>>>> {
+        let Some(rowid) = key.maybe_rowid() else {
+            return Ok(IOResult::Done(None));
+        };
+        let Some(current) = self.current else {
+            return Ok(IOResult::Done(None));
+        };
+        if !self.children[current].cursor.has_record() {
+            return Ok(IOResult::Done(None));
+        }
+        let current_rowid = crate::return_if_io!(self.children[current].cursor.rowid());
+        if current_rowid != Some(rowid) {
+            return Ok(IOResult::Done(None));
+        }
+        if crate::return_if_io!(self.current_table_timestamp(current, rowid)) != Some(timestamp) {
+            return Ok(IOResult::Done(None));
+        }
+        Ok(IOResult::Done(Some(
+            self.children[current].handle.descriptor.clone(),
+        )))
     }
 
     fn current_cursor(&mut self) -> Option<&mut dyn CursorTrait> {
@@ -676,7 +742,7 @@ impl CursorTrait for PartitionedCursor {
         };
         let rowid = crate::return_if_io!(self.children[current].cursor.rowid());
         if let Some(rowid) = rowid {
-            self.remember_current_route(rowid);
+            crate::return_if_io!(self.remember_current_route(rowid));
         }
         Ok(IOResult::Done(rowid))
     }
@@ -798,37 +864,63 @@ impl CursorTrait for PartitionedCursor {
     fn insert(&mut self, key: &BTreeKey) -> Result<IOResult<()>> {
         let descriptor = if self.index.is_none() {
             let timestamp = self.timestamp_for_table_key(key)?;
-            self.descriptor_for_timestamp(timestamp)?
+            let routed = key.maybe_rowid().and_then(|rowid| {
+                self.connection
+                    .partition_route(&self.table.name, rowid)
+                    .filter(|route| route.timestamp_micros == Some(timestamp))
+            });
+            if let Some(route) = routed {
+                self.connection
+                    .db
+                    .partition_catalog
+                    .descriptor_for_range(route.range)
+                    .ok_or_else(|| {
+                        LimboError::InternalError(format!(
+                            "time partition route [{}, {}) is absent from the partition catalog",
+                            route.range.start, route.range.end
+                        ))
+                    })?
+            } else if let Some(descriptor) =
+                crate::return_if_io!(self.descriptor_for_unchanged_table_row(key, timestamp))
+            {
+                descriptor
+            } else {
+                self.descriptor_for_timestamp(timestamp)?
+            }
         } else {
             let rowid = Self::index_rowid(key)?;
-            let range_start = self
+            let route = self
                 .connection
                 .partition_route(&self.table.name, rowid)
                 .ok_or_else(|| {
                     LimboError::InternalError(format!(
-                        "no daily route recorded for index '{}' rowid {rowid}",
+                        "no time-range route recorded for index '{}' rowid {rowid}",
                         self.index.as_ref().unwrap().name
                     ))
                 })?;
             self.connection
                 .db
                 .partition_catalog
-                .descriptor(range_start)
+                .descriptor_for_range(route.range)
                 .ok_or_else(|| {
                     LimboError::InternalError(format!(
-                        "daily route {range_start} is absent from the partition catalog"
+                        "time partition route [{}, {}) is absent from the partition catalog",
+                        route.range.start, route.range.end
                     ))
                 })?
         };
         let child = crate::return_if_io!(self.ensure_child(descriptor.clone()));
         crate::return_if_io!(self.ensure_child_write(child));
-        match self.insert_range_start {
-            None => self.insert_range_start = Some(descriptor.range().start),
-            Some(range_start) if range_start == descriptor.range().start => {}
-            Some(range_start) => {
+        match self.insert_range {
+            None => self.insert_range = Some(descriptor.range()),
+            Some(range) if range == descriptor.range() => {}
+            Some(range) => {
                 return Err(LimboError::InternalError(format!(
-                    "partition insert route changed from {range_start} to {} across IO",
-                    descriptor.range().start
+                    "partition insert route changed from [{}, {}) to [{}, {}) across IO",
+                    range.start,
+                    range.end,
+                    descriptor.range().start,
+                    descriptor.range().end,
                 )))
             }
         }
@@ -837,7 +929,7 @@ impl CursorTrait for PartitionedCursor {
                 InsertPhase::CheckOldRow => {
                     let old_child = self.current.filter(|current| {
                         self.index.is_none()
-                            && self.children[*current].range_start != descriptor.range().start
+                            && self.children[*current].range != descriptor.range()
                             && self.children[*current].cursor.has_record()
                     });
                     let moving_existing_row = if let Some(old_child) = old_child {
@@ -883,7 +975,7 @@ impl CursorTrait for PartitionedCursor {
                 }
                 InsertPhase::Insert => {
                     crate::return_if_io!(self.children[child].cursor.insert(key));
-                    self.insert_range_start = None;
+                    self.insert_range = None;
                     self.insert_phase = InsertPhase::CheckOldRow;
                     break;
                 }
@@ -895,7 +987,8 @@ impl CursorTrait for PartitionedCursor {
                 self.connection.remember_partition_route(
                     &self.table.name,
                     rowid,
-                    descriptor.range().start,
+                    descriptor.range(),
+                    self.timestamp_for_table_key(key)?,
                 );
             }
         }

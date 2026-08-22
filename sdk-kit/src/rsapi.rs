@@ -1080,6 +1080,28 @@ impl TursoDatabase {
         Ok(TursoConnection::new(&self.config, connection))
     }
 
+    /// Configure the physical interval used by newly created time-partition
+    /// files. Existing ranges are left untouched.
+    pub fn set_time_partition_interval_micros(
+        &self,
+        interval_micros: i64,
+    ) -> Result<(), TursoError> {
+        let inner_db = self.db.lock().unwrap();
+        let db = inner_db
+            .as_ref()
+            .ok_or_else(|| TursoError::Misuse("database must be opened first".to_string()))?;
+        db.set_time_partition_interval_micros(interval_micros)
+            .map_err(TursoError::from)
+    }
+
+    pub fn time_partition_interval_micros(&self) -> Result<i64, TursoError> {
+        let inner_db = self.db.lock().unwrap();
+        let db = inner_db
+            .as_ref()
+            .ok_or_else(|| TursoError::Misuse("database must be opened first".to_string()))?;
+        Ok(db.time_partition_interval_micros())
+    }
+
     /// helper method to get C raw container with TursoDatabase instance
     /// this method is used in the capi wrappers
     pub fn to_capi(self: Arc<Self>) -> *mut capi::c::turso_database_t {
@@ -1184,6 +1206,41 @@ impl TursoConnection {
     }
     pub fn last_insert_rowid(&self) -> i64 {
         self.connection.last_insert_rowid()
+    }
+
+    pub fn set_time_partition_interval_micros(
+        &self,
+        interval_micros: i64,
+    ) -> Result<(), TursoError> {
+        self.connection
+            .set_time_partition_interval_micros(interval_micros)
+            .map_err(TursoError::from)
+    }
+
+    pub fn time_partition_interval_micros(&self) -> i64 {
+        self.connection.time_partition_interval_micros()
+    }
+
+    pub fn time_partitions(&self) -> Result<Vec<turso_core::PartitionRange>, TursoError> {
+        self.connection.time_partitions().map_err(TursoError::from)
+    }
+
+    pub fn delete_time_partition(
+        &self,
+        timestamp_micros: i64,
+    ) -> Result<turso_core::PartitionRange, TursoError> {
+        self.connection
+            .delete_time_partition(timestamp_micros)
+            .map_err(TursoError::from)
+    }
+
+    pub fn delete_time_partition_range(
+        &self,
+        range: turso_core::PartitionRange,
+    ) -> Result<turso_core::PartitionRange, TursoError> {
+        self.connection
+            .delete_time_partition_range(range)
+            .map_err(TursoError::from)
     }
 
     #[allow(clippy::too_many_arguments)]

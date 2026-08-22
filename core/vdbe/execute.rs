@@ -608,7 +608,7 @@ pub fn op_checkpoint(
             .has_partitioned_tables()
     {
         return Err(LimboError::InvalidArgument(
-            "explicit WAL checkpoint is not yet supported while the main database contains time-partitioned tables; daily WALs are checkpointed automatically"
+            "explicit WAL checkpoint is not yet supported while the main database contains time-partitioned tables; partition WALs are checkpointed automatically"
                 .to_string(),
         ));
     }
@@ -12293,19 +12293,32 @@ pub fn op_idx_insert(
             }
         };
         let catalog = &program.connection.db.partition_catalog;
-        let range = catalog.range_for_timestamp(timestamp)?;
-        // A deletion request may have retired the day after this statement
-        // pinned its cursor snapshot. Keep using that descriptor so the old
-        // statement can finish; a newly started statement has no lease and its
-        // physical cursor will still reject the retiring day with Busy.
-        let descriptor = match catalog.descriptor(range.start) {
-            Some(descriptor) => descriptor,
-            None => catalog.resolve(timestamp)?,
+        let existing_route = program
+            .connection
+            .partition_route(&index.table_name, rowid)
+            .filter(|route| route.timestamp_micros == Some(timestamp));
+        let descriptor = if let Some(route) = existing_route {
+            catalog.descriptor_for_range(route.range).ok_or_else(|| {
+                LimboError::InternalError(format!(
+                    "time partition route [{}, {}) is absent from the partition catalog",
+                    route.range.start, route.range.end
+                ))
+            })?
+        } else {
+            let range = catalog.range_for_timestamp(timestamp)?;
+            // A deletion request may have retired the range after this
+            // statement pinned its cursor snapshot. Keep using that
+            // descriptor so the old statement can finish.
+            match catalog.descriptor_for_range(range) {
+                Some(descriptor) => descriptor,
+                None => catalog.resolve(timestamp)?,
+            }
         };
         program.connection.remember_partition_route(
             &index.table_name,
             rowid,
-            descriptor.range().start,
+            descriptor.range(),
+            timestamp,
         );
     }
 

@@ -777,6 +777,57 @@ async fn test_encryption() {
 }
 
 #[tokio::test]
+async fn encrypted_time_partitions_follow_runtime_interval_changes() {
+    const FIFTEEN_MINUTES: i64 = 15 * 60 * 1_000_000;
+    const HOUR: i64 = 60 * 60 * 1_000_000;
+    let temp_dir = tempfile::tempdir().unwrap();
+    let db_file = temp_dir.path().join("encrypted-partitions.db");
+    let db_file = db_file.to_str().unwrap();
+    let encryption = EncryptionOpts {
+        hexkey: "b1bbfda4f589dc9daaf004fe21111e00dc00c98237102f5c7002a5669fc76327".to_string(),
+        cipher: "aegis256".to_string(),
+    };
+
+    let db = Builder::new_local(db_file)
+        .experimental_encryption(true)
+        .with_encryption(encryption.clone())
+        .time_partition_interval_micros(FIFTEEN_MINUTES)
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(
+        db.time_partition_interval_micros().unwrap(),
+        FIFTEEN_MINUTES
+    );
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "CREATE TABLE events(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, value TEXT) \
+         PARTITION BY (ts)",
+        (),
+    )
+    .await
+    .unwrap();
+    conn.execute("INSERT INTO events VALUES(1, 1, 'quarter-hour')", ())
+        .await
+        .unwrap();
+    conn.set_time_partition_interval_micros(HOUR).unwrap();
+    conn.execute("INSERT INTO events VALUES(2, 2, 'hour')", ())
+        .await
+        .unwrap();
+    assert_eq!(conn.time_partitions().unwrap().len(), 2);
+
+    let mut rows = conn
+        .query("SELECT id FROM events ORDER BY id", ())
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next().await.unwrap() {
+        ids.push(row.get::<i64>(0).unwrap());
+    }
+    assert_eq!(ids, vec![1, 2]);
+}
+
+#[tokio::test]
 /// This results in a panic if the query isn't correctly reset
 async fn test_query_without_reset_does_not_panic() {
     let tempfile = tempfile::NamedTempFile::new().unwrap();

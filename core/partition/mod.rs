@@ -29,8 +29,6 @@ use crate::{LimboError, Result};
 use chrono::{DateTime, Utc};
 use rustc_hash::FxHashMap as HashMap;
 use std::collections::BTreeMap;
-#[cfg(feature = "fs")]
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use turso_parser::ast::{Cmd, Stmt};
 use turso_parser::parser::Parser;
@@ -43,10 +41,10 @@ const PARTITION_FORMAT_VERSION: i64 = 1;
 
 const PARTITION_ACCESS_WRITER: usize = 1usize << (usize::BITS - 1);
 
-/// Process-local gate for one logical database. Readers may merge daily files
+/// Process-local gate for one logical database. Readers may merge range files
 /// concurrently, while a writer excludes every other partition reader until
 /// its logical transaction has committed or rolled back. This prevents the
-/// sequential WAL publication of several daily files from becoming visible
+/// sequential WAL publication of several range files from becoming visible
 /// halfway through to another connection in this process.
 #[derive(Debug, Default)]
 pub(crate) struct PartitionAccess {
@@ -152,10 +150,10 @@ impl TimePartitionConfig {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.interval_micros != DAY_MICROS {
-            return Err(LimboError::InvalidArgument(format!(
-                "native time partitioning currently requires a UTC-day interval of {DAY_MICROS} microseconds"
-            )));
+        if self.interval_micros <= 0 {
+            return Err(LimboError::InvalidArgument(
+                "time partition interval must be greater than zero microseconds".to_string(),
+            ));
         }
         if self.directory.as_os_str().is_empty() {
             return Err(LimboError::InvalidArgument(
@@ -188,17 +186,7 @@ impl TimePartitionConfig {
     }
 
     fn path_for_range(&self, range: PartitionRange) -> Result<PathBuf> {
-        let seconds = range.start.div_euclid(1_000_000);
-        let micros = range.start.rem_euclid(1_000_000) as u32;
-        let date = DateTime::<Utc>::from_timestamp(seconds, micros * 1_000).ok_or_else(|| {
-            LimboError::InvalidArgument(format!(
-                "partition boundary {} is outside the supported calendar range",
-                range.start
-            ))
-        })?;
-        Ok(self
-            .directory
-            .join(format!("{}.db", date.format("%Y-%m-%d"))))
+        Ok(self.directory.join(partition_database_file_name(range)?))
     }
 }
 
@@ -209,7 +197,89 @@ pub struct PartitionRange {
     pub end: i64,
 }
 
-/// Logical schema information needed to materialize one table in new daily files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PartitionRoute {
+    pub range: PartitionRange,
+    /// Known timestamp of the table row that established this route. Index
+    /// cursors know the physical range but cannot always recover this value.
+    pub timestamp_micros: Option<i64>,
+}
+
+impl PartitionRange {
+    fn validate(self) -> Result<Self> {
+        if self.start >= self.end {
+            return Err(LimboError::InvalidArgument(format!(
+                "time partition range [{}, {}) is empty or reversed",
+                self.start, self.end
+            )));
+        }
+        Ok(self)
+    }
+
+    fn contains(self, timestamp_micros: i64) -> bool {
+        self.start <= timestamp_micros && timestamp_micros < self.end
+    }
+}
+
+const RANGE_FILE_PREFIX: &str = "segment-";
+
+/// Keep the original date-only names for UTC-day files. Other ranges encode
+/// both exact boundaries, so directory discovery never needs the current
+/// interval setting to reconstruct historical segments.
+fn partition_database_file_name(range: PartitionRange) -> Result<String> {
+    range.validate()?;
+    if range.end.checked_sub(range.start) == Some(DAY_MICROS)
+        && range.start.rem_euclid(DAY_MICROS) == 0
+    {
+        let seconds = range.start.div_euclid(1_000_000);
+        let micros = range.start.rem_euclid(1_000_000) as u32;
+        if let Some(date) = DateTime::<Utc>::from_timestamp(seconds, micros * 1_000) {
+            return Ok(format!("{}.db", date.format("%Y-%m-%d")));
+        }
+    }
+    Ok(format!(
+        "{RANGE_FILE_PREFIX}{}_{}.db",
+        range.start, range.end
+    ))
+}
+
+/// Parse only canonical names emitted by [`partition_database_file_name`].
+/// Commit recovery also uses this parser so a manifest cannot redirect writes
+/// to an arbitrary file merely because it lives in the partition directory.
+pub(crate) fn parse_partition_database_file_name(file_name: &str) -> Option<PartitionRange> {
+    if let Some(date_text) = file_name.strip_suffix(".db") {
+        if let Ok(date) = chrono::NaiveDate::parse_from_str(date_text, "%Y-%m-%d") {
+            if date.format("%Y-%m-%d").to_string() != date_text {
+                return None;
+            }
+            let start = date
+                .and_hms_opt(0, 0, 0)
+                .expect("midnight is a valid time")
+                .and_utc()
+                .timestamp_micros();
+            return start
+                .checked_add(DAY_MICROS)
+                .map(|end| PartitionRange { start, end });
+        }
+    }
+
+    let encoded = file_name
+        .strip_prefix(RANGE_FILE_PREFIX)?
+        .strip_suffix(".db")?;
+    let (start, end) = encoded.split_once('_')?;
+    let range = PartitionRange {
+        start: start.parse().ok()?,
+        end: end.parse().ok()?,
+    };
+    if range.start >= range.end
+        || format!("{RANGE_FILE_PREFIX}{}_{}.db", range.start, range.end) != file_name
+    {
+        return None;
+    }
+    Some(range)
+}
+
+/// Logical schema information needed to materialize one table in new range files.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PartitionedTable {
     pub name: String,
@@ -337,14 +407,14 @@ pub(crate) fn idempotent_schema_sql(sql: &str) -> Result<String> {
 }
 
 /// Normalize a physical table definition before comparing the logical schema
-/// with an already materialized daily database. `IF NOT EXISTS` is an
+/// with an already materialized range database. `IF NOT EXISTS` is an
 /// execution detail and must not make two otherwise identical definitions
 /// compare as different.
 pub(crate) fn canonical_physical_table_sql(sql: &str) -> Result<String> {
     let mut parser = Parser::new(sql.as_bytes());
     let Some(Cmd::Stmt(mut statement)) = parser.next_cmd()? else {
         return Err(LimboError::Corrupt(format!(
-            "daily database table schema is not a statement: {sql}"
+            "time-range database table schema is not a statement: {sql}"
         )));
     };
     match &mut statement {
@@ -362,7 +432,7 @@ pub(crate) fn canonical_physical_table_sql(sql: &str) -> Result<String> {
         }
         _ => {
             return Err(LimboError::Corrupt(format!(
-                "daily database table schema is not CREATE TABLE: {sql}"
+                "time-range database table schema is not CREATE TABLE: {sql}"
             )))
         }
     }
@@ -371,7 +441,7 @@ pub(crate) fn canonical_physical_table_sql(sql: &str) -> Result<String> {
 
 /// The marker table is deliberately schema-only: its CHECK constraints carry
 /// the logical database identity and exact half-open time range. This lets the
-/// open path validate a daily file before it mutates any user table, without a
+/// open path validate a range file before it mutates any user table, without a
 /// second row-reading state machine.
 pub(crate) fn metadata_schema_sql(logical_database: &str, range: PartitionRange) -> String {
     let logical_database = crate::util::escape_sql_string_literal(logical_database);
@@ -396,14 +466,14 @@ enum PartitionLifecycle {
     Retiring = 1,
 }
 
-/// One database-wide daily file. It may contain any number of partitioned tables.
+/// One database-wide range file. It may contain any number of partitioned tables.
 #[derive(Debug)]
 pub(crate) struct PartitionDescriptor {
     range: PartitionRange,
     path: PathBuf,
     lifecycle: AtomicU8,
     leases: AtomicUsize,
-    /// False between catalog routing and creation of a brand-new daily file.
+    /// False between catalog routing and creation of a brand-new range file.
     /// A concurrent directory scan must not mistake that short window for an
     /// external deletion.
     materialized: AtomicBool,
@@ -483,13 +553,13 @@ impl PartitionDescriptor {
     }
 }
 
-/// Pins a daily file for the lifetime of a statement or transaction snapshot.
+/// Pins a range file for the lifetime of a statement or transaction snapshot.
 #[derive(Debug)]
 pub(crate) struct PartitionLease {
     descriptor: Arc<PartitionDescriptor>,
 }
 
-/// Per-connection physical handle for one daily database. The child
+/// Per-connection physical handle for one range database. The child
 /// connection is retained because it owns the pager lifecycle and the parsed
 /// physical schema used to resolve table/index root pages.
 pub(crate) struct PartitionHandle {
@@ -508,7 +578,7 @@ impl std::fmt::Debug for PartitionHandle {
     }
 }
 
-/// Re-entrant daily-database open and schema-materialization driver.
+/// Re-entrant range-database open and schema-materialization driver.
 #[cfg(feature = "fs")]
 #[derive(Default)]
 pub(crate) enum PartitionOpenState {
@@ -579,14 +649,14 @@ impl Drop for PartitionLease {
 struct CatalogState {
     config: TimePartitionConfig,
     tables: HashMap<String, PartitionedTable>,
-    partitions: BTreeMap<i64, Arc<PartitionDescriptor>>,
+    partitions: BTreeMap<PartitionRange, Arc<PartitionDescriptor>>,
 }
 
 /// Authoritative process-local view of a logical database's partition catalog.
 pub(crate) struct PartitionCatalog {
     state: RwLock<CatalogState>,
     /// Changes only when the physical table/index layout changes. Adding or
-    /// removing a daily file must not make already-open handles stale.
+    /// removing a range file must not make already-open handles stale.
     schema_generation: AtomicU64,
     generation: AtomicU64,
 }
@@ -655,8 +725,11 @@ impl PartitionCatalog {
             .collect()
     }
 
-    pub(crate) fn descriptor(&self, range_start: i64) -> Option<Arc<PartitionDescriptor>> {
-        self.state.read().partitions.get(&range_start).cloned()
+    pub(crate) fn descriptor_for_range(
+        &self,
+        range: PartitionRange,
+    ) -> Option<Arc<PartitionDescriptor>> {
+        self.state.read().partitions.get(&range).cloned()
     }
 
     pub(crate) fn range_for_timestamp(&self, timestamp_micros: i64) -> Result<PartitionRange> {
@@ -666,8 +739,26 @@ impl PartitionCatalog {
             .range_for_timestamp(timestamp_micros)
     }
 
+    pub(crate) fn interval_micros(&self) -> i64 {
+        self.state.read().config.interval_micros
+    }
+
+    pub(crate) fn set_interval_micros(&self, interval_micros: i64) -> Result<()> {
+        let mut state = self.state.write();
+        let mut config = state.config.clone();
+        config.interval_micros = interval_micros;
+        config.validate()?;
+        if state.config == config {
+            return Ok(());
+        }
+        state.config = config;
+        drop(state);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
     /// Return whether a user-supplied database path resolves inside the
-    /// directory reserved for physical daily databases. SQL ATTACH must never
+    /// directory reserved for physical range databases. SQL ATTACH must never
     /// expose those files as independent databases because that would bypass
     /// global constraints, the access gate, and logical group commit.
     #[cfg(feature = "fs")]
@@ -715,7 +806,7 @@ impl PartitionCatalog {
         }
 
         // Canonical paths catch symbolic links but not hard links. Compare
-        // file identities as well so the same daily database cannot be named
+        // file identities as well so the same range database cannot be named
         // through another directory entry outside the reserved directory.
         let path = path.to_str().ok_or_else(|| {
             LimboError::InvalidArgument("ATTACH path is not valid UTF-8".to_string())
@@ -825,7 +916,7 @@ impl PartitionCatalog {
         })
     }
 
-    /// Reconcile the process catalog with daily files currently present on
+    /// Reconcile the process catalog with range files currently present on
     /// disk. A disappeared file is hidden from new snapshots immediately; an
     /// older query that already leased it may finish before final collection.
     #[cfg(feature = "fs")]
@@ -844,7 +935,7 @@ impl PartitionCatalog {
                 ))
             }
         };
-        let mut discovered = BTreeSet::new();
+        let mut discovered = BTreeMap::new();
         let mut retired_files = Vec::new();
         for entry in entries.into_iter().flatten() {
             let entry = entry.map_err(|error| {
@@ -855,23 +946,23 @@ impl PartitionCatalog {
                 continue;
             };
             if let Some(active_name) = file_name.strip_suffix(".retired") {
-                if active_name.ends_with(".db") {
+                if parse_partition_database_file_name(active_name).is_some() {
                     retired_files.push((entry.path(), directory.join(active_name)));
                 }
                 continue;
             }
-            let Some(date_text) = file_name.strip_suffix(".db") else {
+            let Some(range) = parse_partition_database_file_name(file_name) else {
                 continue;
             };
-            let Ok(date) = chrono::NaiveDate::parse_from_str(date_text, "%Y-%m-%d") else {
-                continue;
-            };
-            let start = date
-                .and_hms_opt(0, 0, 0)
-                .expect("midnight is a valid time")
-                .and_utc()
-                .timestamp_micros();
-            discovered.insert(start);
+            if let Some(existing) = discovered.insert(range, entry.path()) {
+                return Err(LimboError::Corrupt(format!(
+                    "time partition range [{}, {}) is represented by both '{}' and '{}'",
+                    range.start,
+                    range.end,
+                    existing.display(),
+                    file_name,
+                )));
+            }
         }
 
         if !retired_files.is_empty() {
@@ -894,40 +985,30 @@ impl PartitionCatalog {
 
         let mut changed = false;
         let mut state = self.state.write();
-        for &start in &discovered {
-            if let Some(existing) = state.partitions.get(&start) {
+        for (&range, path) in &discovered {
+            if let Some(existing) = state.partitions.get(&range) {
                 existing.mark_materialized();
                 if !existing.is_retiring() || existing.lease_count() != 0 {
                     continue;
                 }
             }
-            let range = PartitionRange {
-                start,
-                end: start
-                    .checked_add(state.config.interval_micros)
-                    .ok_or_else(|| {
-                        LimboError::Corrupt(format!(
-                            "daily partition boundary {start} overflows its range"
-                        ))
-                    })?,
-            };
-            let path = state.config.path_for_range(range)?;
-            state
-                .partitions
-                .insert(start, Arc::new(PartitionDescriptor::new(range, path, true)));
+            state.partitions.insert(
+                range,
+                Arc::new(PartitionDescriptor::new(range, path.clone(), true)),
+            );
             changed = true;
         }
 
-        let missing: Vec<i64> = state
+        let missing: Vec<PartitionRange> = state
             .partitions
             .iter()
-            .filter_map(|(&start, _)| (!discovered.contains(&start)).then_some(start))
+            .filter_map(|(&range, _)| (!discovered.contains_key(&range)).then_some(range))
             .collect();
         let mut missing_sidecars = Vec::new();
-        for start in missing {
+        for range in missing {
             let descriptor = state
                 .partitions
-                .get(&start)
+                .get(&range)
                 .expect("missing descriptor was collected from this map")
                 .clone();
             if !descriptor.was_materialized() {
@@ -938,7 +1019,7 @@ impl PartitionCatalog {
                 changed = true;
             }
             if descriptor.lease_count() == 0 {
-                state.partitions.remove(&start);
+                state.partitions.remove(&range);
                 missing_sidecars.push(descriptor.path().to_path_buf());
                 changed = true;
             }
@@ -971,11 +1052,11 @@ impl PartitionCatalog {
         Ok(())
     }
 
-    /// Resolve or register the one daily file shared by all partitioned tables.
+    /// Resolve or register the one range file shared by all partitioned tables.
     pub(crate) fn resolve(&self, timestamp_micros: i64) -> Result<Arc<PartitionDescriptor>> {
         let config = self.state.read().config.clone();
         let range = config.range_for_timestamp(timestamp_micros)?;
-        if let Some(existing) = self.state.read().partitions.get(&range.start) {
+        if let Some(existing) = self.state.read().partitions.get(&range) {
             if existing.is_retiring() {
                 return Err(LimboError::Busy);
             }
@@ -984,30 +1065,31 @@ impl PartitionCatalog {
 
         let path = config.path_for_range(range)?;
         let mut state = self.state.write();
-        if let Some(existing) = state.partitions.get(&range.start) {
+        if let Some(existing) = state.partitions.get(&range) {
             if existing.is_retiring() {
                 return Err(LimboError::Busy);
             }
             return Ok(existing.clone());
         }
         let descriptor = Arc::new(PartitionDescriptor::new(range, path, false));
-        state.partitions.insert(range.start, descriptor.clone());
+        state.partitions.insert(range, descriptor.clone());
         drop(state);
         self.generation.fetch_add(1, Ordering::AcqRel);
         Ok(descriptor)
     }
 
     #[cfg(test)]
-    pub(crate) fn acquire(&self, range_start: i64) -> Result<PartitionLease> {
+    pub(crate) fn acquire(&self, range: PartitionRange) -> Result<PartitionLease> {
         let descriptor = self
             .state
             .read()
             .partitions
-            .get(&range_start)
+            .get(&range)
             .cloned()
             .ok_or_else(|| {
                 LimboError::InvalidArgument(format!(
-                    "no partition starts at timestamp {range_start}"
+                    "no time partition has range [{}, {})",
+                    range.start, range.end
                 ))
             })?;
         descriptor.acquire().ok_or(LimboError::Busy)
@@ -1017,22 +1099,49 @@ impl PartitionCatalog {
         &self,
         timestamp_micros: i64,
     ) -> Result<Arc<PartitionDescriptor>> {
-        let range = self
-            .state
-            .read()
-            .config
-            .range_for_timestamp(timestamp_micros)?;
+        let state = self.state.read();
+        let mut matches = state
+            .partitions
+            .values()
+            .filter(|descriptor| descriptor.range().contains(timestamp_micros));
+        let descriptor = matches.next().cloned().ok_or_else(|| {
+            LimboError::InvalidArgument(format!(
+                "no time partition contains timestamp {timestamp_micros}"
+            ))
+        })?;
+        if matches.next().is_some() {
+            return Err(LimboError::InvalidArgument(format!(
+                "multiple time partitions contain timestamp {timestamp_micros}; delete an exact PartitionRange instead"
+            )));
+        }
+        drop(state);
+        self.begin_retire_descriptor(descriptor)
+    }
+
+    pub(crate) fn begin_retire_range(
+        &self,
+        range: PartitionRange,
+    ) -> Result<Arc<PartitionDescriptor>> {
+        range.validate()?;
         let descriptor = self
             .state
             .read()
             .partitions
-            .get(&range.start)
+            .get(&range)
             .cloned()
             .ok_or_else(|| {
                 LimboError::InvalidArgument(format!(
-                    "no time partition contains timestamp {timestamp_micros}"
+                    "no time partition has range [{}, {})",
+                    range.start, range.end
                 ))
             })?;
+        self.begin_retire_descriptor(descriptor)
+    }
+
+    fn begin_retire_descriptor(
+        &self,
+        descriptor: Arc<PartitionDescriptor>,
+    ) -> Result<Arc<PartitionDescriptor>> {
         if !descriptor.is_retiring() {
             descriptor.retire()?;
             self.generation.fetch_add(1, Ordering::AcqRel);
@@ -1043,16 +1152,17 @@ impl PartitionCatalog {
     /// Atomically hides a partition from new snapshots. Physical removal is deferred
     /// until every lease acquired by an older snapshot has been released.
     #[cfg(test)]
-    pub(crate) fn retire(&self, range_start: i64) -> Result<Arc<PartitionDescriptor>> {
+    pub(crate) fn retire(&self, range: PartitionRange) -> Result<Arc<PartitionDescriptor>> {
         let descriptor = self
             .state
             .read()
             .partitions
-            .get(&range_start)
+            .get(&range)
             .cloned()
             .ok_or_else(|| {
                 LimboError::InvalidArgument(format!(
-                    "no partition starts at timestamp {range_start}"
+                    "no time partition has range [{}, {})",
+                    range.start, range.end
                 ))
             })?;
         descriptor.retire()?;
@@ -1060,20 +1170,24 @@ impl PartitionCatalog {
         Ok(descriptor)
     }
 
-    pub(crate) fn finish_retire(&self, range_start: i64) -> Result<Arc<PartitionDescriptor>> {
+    pub(crate) fn finish_retire(&self, range: PartitionRange) -> Result<Arc<PartitionDescriptor>> {
         let mut state = self.state.write();
-        let descriptor = state.partitions.get(&range_start).cloned().ok_or_else(|| {
-            LimboError::InvalidArgument(format!("no partition starts at timestamp {range_start}"))
+        let descriptor = state.partitions.get(&range).cloned().ok_or_else(|| {
+            LimboError::InvalidArgument(format!(
+                "no time partition has range [{}, {})",
+                range.start, range.end
+            ))
         })?;
         if !descriptor.is_retiring() {
             return Err(LimboError::InternalError(format!(
-                "active partition {range_start} cannot be collected"
+                "active time partition [{}, {}) cannot be collected",
+                range.start, range.end
             )));
         }
         if descriptor.lease_count() != 0 {
             return Err(LimboError::Busy);
         }
-        state.partitions.remove(&range_start);
+        state.partitions.remove(&range);
         drop(state);
         self.generation.fetch_add(1, Ordering::AcqRel);
         Ok(descriptor)
@@ -1114,20 +1228,18 @@ mod tests {
     fn retiring_partition_is_hidden_until_old_snapshot_releases_it() {
         let catalog = PartitionCatalog::new(TimePartitionConfig::daily("archive")).unwrap();
         let descriptor = catalog.resolve(1_756_339_200_000_000).unwrap();
-        let lease = catalog.acquire(descriptor.range().start).unwrap();
+        let range = descriptor.range();
+        let lease = catalog.acquire(range).unwrap();
 
-        catalog.retire(descriptor.range().start).unwrap();
+        catalog.retire(range).unwrap();
+        assert!(matches!(catalog.acquire(range), Err(LimboError::Busy)));
         assert!(matches!(
-            catalog.acquire(descriptor.range().start),
-            Err(LimboError::Busy)
-        ));
-        assert!(matches!(
-            catalog.finish_retire(descriptor.range().start),
+            catalog.finish_retire(range),
             Err(LimboError::Busy)
         ));
 
         drop(lease);
-        catalog.finish_retire(descriptor.range().start).unwrap();
+        catalog.finish_retire(range).unwrap();
     }
 
     #[test]
@@ -1139,12 +1251,76 @@ mod tests {
 
         catalog.rescan_files().unwrap();
         assert!(Arc::ptr_eq(
-            &catalog.descriptor(descriptor.range().start).unwrap(),
+            &catalog.descriptor_for_range(descriptor.range()).unwrap(),
             &descriptor
         ));
 
         descriptor.mark_materialized();
         catalog.rescan_files().unwrap();
-        assert!(catalog.descriptor(descriptor.range().start).is_none());
+        assert!(catalog.descriptor_for_range(descriptor.range()).is_none());
+    }
+
+    #[test]
+    fn changing_interval_keeps_exact_historical_ranges() {
+        let catalog = PartitionCatalog::new(TimePartitionConfig::daily("archive")).unwrap();
+        let daily = catalog.resolve(1).unwrap();
+
+        catalog.set_interval_micros(15 * 60 * 1_000_000).unwrap();
+        let quarter_hour = catalog.resolve(2).unwrap();
+        catalog.set_interval_micros(60 * 60 * 1_000_000).unwrap();
+        let hour = catalog.resolve(3).unwrap();
+
+        assert_eq!(
+            daily.range(),
+            PartitionRange {
+                start: 0,
+                end: DAY_MICROS
+            }
+        );
+        assert_eq!(
+            quarter_hour.range(),
+            PartitionRange {
+                start: 0,
+                end: 900_000_000
+            }
+        );
+        assert_eq!(
+            hour.range(),
+            PartitionRange {
+                start: 0,
+                end: 3_600_000_000
+            }
+        );
+        assert_eq!(catalog.active_descriptors().len(), 3);
+        assert_eq!(daily.path(), Path::new("archive/1970-01-01.db"));
+        assert_eq!(
+            quarter_hour.path(),
+            Path::new("archive/segment-0_900000000.db")
+        );
+        assert_eq!(hour.path(), Path::new("archive/segment-0_3600000000.db"));
+    }
+
+    #[test]
+    fn partition_file_names_round_trip_negative_and_legacy_ranges() {
+        let extreme_start = (i64::MAX.div_euclid(DAY_MICROS) - 1) * DAY_MICROS;
+        for range in [
+            PartitionRange {
+                start: -900_000_000,
+                end: 0,
+            },
+            PartitionRange {
+                start: 0,
+                end: DAY_MICROS,
+            },
+            PartitionRange {
+                start: extreme_start,
+                end: extreme_start + DAY_MICROS,
+            },
+        ] {
+            let name = partition_database_file_name(range).unwrap();
+            assert_eq!(parse_partition_database_file_name(&name), Some(range));
+        }
+        assert!(parse_partition_database_file_name("segment-00_1.db").is_none());
+        assert!(parse_partition_database_file_name("segment-0_0.db").is_none());
     }
 }

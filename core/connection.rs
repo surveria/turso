@@ -421,20 +421,23 @@ pub struct Connection {
     pub(crate) temp: TempDbContext,
     /// Attached databases
     pub(super) attached_databases: RwLock<DatabaseCatalog>,
-    /// Internal daily databases opened by this logical connection. They are
+    /// Internal time-range databases opened by this logical connection. They are
     /// deliberately separate from SQL ATTACH so schema names never leak into
     /// user queries or PRAGMA database_list.
-    pub(crate) partition_handles: RwLock<HashMap<i64, Arc<crate::partition::PartitionHandle>>>,
-    /// Rowid-to-day decisions made by partitioned table cursors and consumed
+    pub(crate) partition_handles:
+        RwLock<HashMap<crate::partition::PartitionRange, Arc<crate::partition::PartitionHandle>>>,
+    /// Rowid-to-range decisions made by partitioned table cursors and consumed
     /// by their secondary-index cursors in the same logical transaction.
-    pub(crate) partition_routes: Mutex<HashMap<(String, i64), i64>>,
-    /// Daily-file snapshot pinned by an explicit transaction. A delete may
-    /// hide a day from new transactions, but a transaction that already saw
+    pub(crate) partition_routes: Mutex<HashMap<(String, i64), crate::partition::PartitionRoute>>,
+    /// Time-range snapshot pinned by an explicit transaction. A delete may
+    /// hide a range from new transactions, but a transaction that already saw
     /// it keeps both its descriptor and lease until COMMIT/ROLLBACK.
     pub(crate) partition_snapshot_active: AtomicBool,
-    pub(crate) partition_snapshot_descriptors:
-        Mutex<HashMap<i64, Arc<crate::partition::PartitionDescriptor>>>,
-    pub(crate) partition_transaction_leases: Mutex<HashMap<i64, crate::partition::PartitionLease>>,
+    pub(crate) partition_snapshot_descriptors: Mutex<
+        HashMap<crate::partition::PartitionRange, Arc<crate::partition::PartitionDescriptor>>,
+    >,
+    pub(crate) partition_transaction_leases:
+        Mutex<HashMap<crate::partition::PartitionRange, crate::partition::PartitionLease>>,
     pub(crate) partition_access_guard: Mutex<Option<crate::partition::PartitionAccessGuard>>,
     /// Pagers enrolled in the current statement savepoint. Partition cursors
     /// are opened lazily, after the main Transaction opcode has already opened
@@ -558,7 +561,7 @@ pub struct Connection {
     pub(crate) prepare_context_generation: AtomicU64,
     /// Last database-scoped partition catalog generation observed by this
     /// connection. A change invalidates prepared programs that captured a
-    /// different daily-file snapshot.
+    /// different time-range snapshot.
     pub(crate) partition_catalog_generation: AtomicU64,
     /// Per-connection last-returned value for each sequence (for currval()).
     pub(crate) sequence_currvals: RwLock<HashMap<String, i64>>,
@@ -2382,7 +2385,7 @@ impl Connection {
         }
         if self.db.partition_catalog.has_partitioned_tables() {
             return Err(LimboError::InvalidArgument(
-                "explicit WAL checkpoint is not yet supported while the main database contains time-partitioned tables; daily WALs are checkpointed automatically"
+                "explicit WAL checkpoint is not yet supported while the main database contains time-partitioned tables; partition WALs are checkpointed automatically"
                     .to_string(),
             ));
         }
@@ -3464,20 +3467,43 @@ impl Connection {
                     .to_string(),
             ));
         }
-        if self.pager.load().has_external_page_codec()
-            || self.encryption_key.read().is_some()
-            || self.get_encryption_cipher_mode().is_some()
-        {
+        let pager = self.pager.load();
+        if pager.has_external_page_codec() {
             return Err(LimboError::InvalidArgument(
-                "native time partitions do not yet support encrypted or externally encoded databases"
+                "native time partitions do not yet support externally encoded databases"
                     .to_string(),
             ));
+        }
+        let cipher = self.get_encryption_cipher_mode();
+        let key = self.encryption_key.read();
+        match (cipher, key.as_ref(), pager.is_encryption_ctx_set()) {
+            (None, None, false) | (Some(_), Some(_), true) => {}
+            _ => return Err(LimboError::InvalidArgument(
+                "native time partitions require both a cipher and key for an encrypted database"
+                    .to_string(),
+            )),
         }
         Ok(())
     }
 
-    /// Open one daily physical database and reconcile its ordinary table/index
-    /// schema without blocking the IO loop. Daily handles live outside SQL
+    fn time_partition_encryption_opts(&self) -> Result<Option<EncryptionOpts>> {
+        let Some(cipher) = self.get_encryption_cipher_mode() else {
+            return Ok(None);
+        };
+        let key = self.encryption_key.read();
+        let key = key.as_ref().ok_or_else(|| {
+            LimboError::InvalidArgument(
+                "native time partitions require an encryption key".to_string(),
+            )
+        })?;
+        Ok(Some(EncryptionOpts {
+            cipher: cipher.to_string(),
+            hexkey: hex::encode(key.as_slice()),
+        }))
+    }
+
+    /// Open one physical time-range database and reconcile its ordinary
+    /// table/index schema without blocking the IO loop. Partition handles live outside SQL
     /// ATTACH and therefore cannot be named by user statements.
     #[cfg(feature = "fs")]
     pub(crate) fn ensure_partition_handle_nonblock(
@@ -3493,18 +3519,18 @@ impl Connection {
                     // Check the live connection before returning a cached
                     // handle. A journal-mode, codec, or encryption change must
                     // never bypass the partition compatibility gates merely
-                    // because this day was opened earlier.
+                    // because this range was opened earlier.
                     self.validate_time_partition_runtime()?;
                     let schema_generation = self.db.partition_catalog.schema_generation();
                     let pinned_by_transaction = self
                         .partition_snapshot_descriptors
                         .lock()
-                        .get(&descriptor.range().start)
+                        .get(&descriptor.range())
                         .is_some_and(|pinned| Arc::ptr_eq(pinned, &descriptor));
                     if let Some(handle) = self
                         .partition_handles
                         .read()
-                        .get(&descriptor.range().start)
+                        .get(&descriptor.range())
                         .filter(|handle| {
                             handle.schema_generation == schema_generation
                                 && Arc::ptr_eq(&handle.descriptor, &descriptor)
@@ -3555,7 +3581,8 @@ impl Connection {
                     })?;
                     let mut options = crate::database::OpenOptions::new(self.db.dialect())
                         .flags(self.db.open_flags)
-                        .db_opts(self.db.opts);
+                        .db_opts(self.db.opts)
+                        .encryption(self.time_partition_encryption_opts()?);
                     if let Some(db) =
                         Database::resolve_default_storage(&self.db.io, path, &mut options, true)?
                     {
@@ -3629,9 +3656,13 @@ impl Connection {
                     fresh,
                     state: init_state,
                 } => {
-                    let pager = Arc::new(crate::return_if_io!(
-                        db._init_nonblock(init_state, None, None,)
-                    ));
+                    let encryption_key = self.encryption_key.read();
+                    let pager = Arc::new(crate::return_if_io!(db._init_nonblock(
+                        init_state,
+                        encryption_key.as_ref(),
+                        None,
+                    )));
+                    drop(encryption_key);
                     if *fresh {
                         self.apply_page_layout_to_fresh_attach_db(
                             &descriptor.path().display().to_string(),
@@ -3681,10 +3712,11 @@ impl Connection {
                     pager,
                     fresh,
                 } => {
+                    let encryption_key = self.encryption_key.read().clone();
                     let child = db._connect_with_pager_and_default_cache_size(
                         false,
                         pager.clone(),
-                        None,
+                        encryption_key,
                         0,
                     )?;
                     child.syms.write().extend(&self.syms.read());
@@ -3719,7 +3751,7 @@ impl Connection {
                                     crate::partition::canonical_physical_table_sql(&metadata_sql)?;
                                 if physical_sql != desired_sql {
                                     return Err(LimboError::Corrupt(format!(
-                                        "daily database '{}' belongs to a different logical database or time range",
+                                        "time-range database '{}' belongs to a different logical database or range",
                                         descriptor.path().display()
                                     )));
                                 }
@@ -3728,9 +3760,9 @@ impl Connection {
                                 .push(crate::partition::idempotent_schema_sql(&metadata_sql)?),
                             None => {
                                 return Err(LimboError::Corrupt(format!(
-                                    "daily database '{}' has no native time-partition metadata",
-                                    descriptor.path().display()
-                                )))
+                                "time-range database '{}' has no native time-partition metadata",
+                                descriptor.path().display()
+                            )))
                             }
                         }
                         let mut create_tables = HashSet::default();
@@ -3743,7 +3775,7 @@ impl Connection {
                             }
                             // Built-in pragma and dialect virtual tables are
                             // registered in every connection but are not
-                            // persisted objects in the daily database.
+                            // persisted objects in the physical range database.
                             let Some(physical_table) = physical_table.btree() else {
                                 continue;
                             };
@@ -3864,7 +3896,7 @@ impl Connection {
                         .get_btree_table(crate::partition::PARTITION_METADATA_TABLE)
                         .ok_or_else(|| {
                             LimboError::Corrupt(format!(
-                                "daily database '{}' has no native time-partition metadata",
+                                "time-range database '{}' has no native time-partition metadata",
                                 descriptor.path().display()
                             ))
                         })?;
@@ -3875,7 +3907,7 @@ impl Connection {
                         crate::partition::canonical_physical_table_sql(metadata_sql)?;
                     if physical_metadata_sql != desired_metadata_sql {
                         return Err(LimboError::Corrupt(format!(
-                            "daily database '{}' belongs to a different logical database or time range",
+                            "time-range database '{}' belongs to a different logical database or range",
                             descriptor.path().display()
                         )));
                     }
@@ -3883,7 +3915,7 @@ impl Connection {
                         let Some(physical_table) = physical_schema.get_btree_table(&table.name)
                         else {
                             return Err(LimboError::Corrupt(format!(
-                                "daily database '{}' is missing table '{}'",
+                                "time-range database '{}' is missing table '{}'",
                                 descriptor.path().display(),
                                 table.name
                             )));
@@ -3896,7 +3928,7 @@ impl Connection {
                         )?;
                         if physical_sql != desired_sql {
                             return Err(LimboError::Corrupt(format!(
-                                "daily database '{}' has an incompatible definition for table '{}'",
+                                "time-range database '{}' has an incompatible definition for table '{}'",
                                 descriptor.path().display(),
                                 table.name
                             )));
@@ -3905,7 +3937,7 @@ impl Connection {
                         for index_name in &table.physical_index_names {
                             if physical_schema.get_index(&table.name, index_name).is_none() {
                                 return Err(LimboError::Corrupt(format!(
-                                    "daily database '{}' is missing index '{}' for table '{}'",
+                                    "time-range database '{}' is missing index '{}' for table '{}'",
                                     descriptor.path().display(),
                                     index_name,
                                     table.name
@@ -3924,7 +3956,7 @@ impl Connection {
                                 .find(|index| index.name == physical_index.name);
                             if desired.is_none_or(|index| index.sql != physical_sql) {
                                 return Err(LimboError::Corrupt(format!(
-                                    "daily database '{}' has an incompatible index '{}' for table '{}'",
+                                    "time-range database '{}' has an incompatible index '{}' for table '{}'",
                                     descriptor.path().display(),
                                     physical_index.name,
                                     table.name
@@ -3944,7 +3976,7 @@ impl Connection {
                     let handle = self
                         .partition_handles
                         .write()
-                        .entry(descriptor.range().start)
+                        .entry(descriptor.range())
                         .and_modify(|current| {
                             if current.schema_generation < *schema_generation
                                 || !Arc::ptr_eq(&current.descriptor, descriptor)
@@ -3977,10 +4009,35 @@ impl Connection {
         ))
     }
 
-    pub(crate) fn remember_partition_route(&self, table: &str, rowid: i64, range_start: i64) {
+    pub(crate) fn remember_partition_route(
+        &self,
+        table: &str,
+        rowid: i64,
+        range: crate::partition::PartitionRange,
+        timestamp_micros: i64,
+    ) {
+        self.partition_routes.lock().insert(
+            (crate::util::normalize_ident(table), rowid),
+            crate::partition::PartitionRoute {
+                range,
+                timestamp_micros: Some(timestamp_micros),
+            },
+        );
+    }
+
+    pub(crate) fn remember_partition_range(
+        &self,
+        table: &str,
+        rowid: i64,
+        range: crate::partition::PartitionRange,
+    ) {
         self.partition_routes
             .lock()
-            .insert((crate::util::normalize_ident(table), rowid), range_start);
+            .entry((crate::util::normalize_ident(table), rowid))
+            .or_insert(crate::partition::PartitionRoute {
+                range,
+                timestamp_micros: None,
+            });
     }
 
     pub(crate) fn partition_descriptors_for_cursor(
@@ -3997,19 +4054,19 @@ impl Connection {
             let descriptors = self.db.partition_catalog.active_descriptors();
             let mut pending = Vec::with_capacity(descriptors.len());
             for descriptor in descriptors {
-                let start = descriptor.range().start;
+                let range = descriptor.range();
                 let Some(lease) = descriptor.acquire() else {
                     self.partition_snapshot_active
                         .store(false, Ordering::Release);
                     return Err(LimboError::Busy);
                 };
-                pending.push((start, descriptor, lease));
+                pending.push((range, descriptor, lease));
             }
             let mut snapshot = self.partition_snapshot_descriptors.lock();
             let mut leases = self.partition_transaction_leases.lock();
-            for (start, descriptor, lease) in pending {
-                snapshot.insert(start, descriptor);
-                leases.insert(start, lease);
+            for (range, descriptor, lease) in pending {
+                snapshot.insert(range, descriptor);
+                leases.insert(range, lease);
             }
         }
         let mut descriptors: Vec<_> = self
@@ -4018,7 +4075,7 @@ impl Connection {
             .values()
             .cloned()
             .collect();
-        descriptors.sort_by_key(|descriptor| descriptor.range().start);
+        descriptors.sort_by_key(|descriptor| descriptor.range());
         Ok(descriptors)
     }
 
@@ -4043,20 +4100,20 @@ impl Connection {
         &self,
         descriptor: &Arc<crate::partition::PartitionDescriptor>,
     ) -> Result<crate::partition::PartitionLease> {
-        let start = descriptor.range().start;
+        let range = descriptor.range();
         if !self.auto_commit.load(Ordering::Acquire) {
             let mut snapshot = self.partition_snapshot_descriptors.lock();
             let mut leases = self.partition_transaction_leases.lock();
             if leases
-                .get(&start)
+                .get(&range)
                 .is_some_and(|lease| Arc::ptr_eq(lease.descriptor(), descriptor))
             {
                 return Ok(descriptor.acquire_from_pinned_transaction());
             }
-            if let std::collections::hash_map::Entry::Vacant(entry) = leases.entry(start) {
+            if let std::collections::hash_map::Entry::Vacant(entry) = leases.entry(range) {
                 let lease = descriptor.acquire().ok_or(LimboError::Busy)?;
                 entry.insert(lease);
-                snapshot.insert(start, descriptor.clone());
+                snapshot.insert(range, descriptor.clone());
                 self.partition_snapshot_active
                     .store(true, Ordering::Release);
             }
@@ -4064,7 +4121,11 @@ impl Connection {
         descriptor.acquire().ok_or(LimboError::Busy)
     }
 
-    pub(crate) fn partition_route(&self, table: &str, rowid: i64) -> Option<i64> {
+    pub(crate) fn partition_route(
+        &self,
+        table: &str,
+        rowid: i64,
+    ) -> Option<crate::partition::PartitionRoute> {
         self.partition_routes
             .lock()
             .get(&(crate::util::normalize_ident(table), rowid))
@@ -4079,8 +4140,44 @@ impl Connection {
         self.db.delete_time_partition(timestamp_micros)
     }
 
+    #[cfg(not(feature = "fs"))]
+    pub fn delete_time_partition(
+        &self,
+        _timestamp_micros: i64,
+    ) -> Result<crate::partition::PartitionRange> {
+        Err(LimboError::InvalidArgument(
+            "time partition deletion requires filesystem support".to_string(),
+        ))
+    }
+
+    #[cfg(feature = "fs")]
+    pub fn delete_time_partition_range(
+        &self,
+        range: crate::partition::PartitionRange,
+    ) -> Result<crate::partition::PartitionRange> {
+        self.db.delete_time_partition_range(range)
+    }
+
+    #[cfg(not(feature = "fs"))]
+    pub fn delete_time_partition_range(
+        &self,
+        _range: crate::partition::PartitionRange,
+    ) -> Result<crate::partition::PartitionRange> {
+        Err(LimboError::InvalidArgument(
+            "time partition deletion requires filesystem support".to_string(),
+        ))
+    }
+
     pub fn time_partitions(&self) -> Result<Vec<crate::partition::PartitionRange>> {
         self.db.time_partitions()
+    }
+
+    pub fn time_partition_interval_micros(&self) -> i64 {
+        self.db.time_partition_interval_micros()
+    }
+
+    pub fn set_time_partition_interval_micros(&self, interval_micros: i64) -> Result<()> {
+        self.db.set_time_partition_interval_micros(interval_micros)
     }
 
     pub(crate) fn with_partition_pagers<R>(&self, f: impl FnOnce(&[Arc<Pager>]) -> R) -> R {
