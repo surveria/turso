@@ -319,6 +319,7 @@ fn emit_values_to_index(
             record_reg,
             unpacked_start: None,
             unpacked_count: None,
+            partition_key_reg: None,
             flags: IdxInsertFlags::new().no_op_duplicate(),
         });
     }

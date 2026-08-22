@@ -6,8 +6,8 @@ use crate::ast::{
     GeneratedColumnType, GroupBy, Indexed, IndexedColumn, InitDeferredPred, InsertBody,
     JoinConstraint, JoinOperator, JoinType, JoinedSelectTable, LikeOperator, Limit, Literal,
     Materialized, Name, NamedColumnConstraint, NamedTableConstraint, NullsOrder, OneSelect,
-    Operator, Over, PragmaBody, PragmaValue, QualifiedName, RefAct, RefArg, ResolveType,
-    ResultColumn, Select, SelectBody, SelectTable, Set, SortOrder, SortedColumn, Stmt,
+    Operator, Over, PartitionSpec, PragmaBody, PragmaValue, QualifiedName, RefAct, RefArg,
+    ResolveType, ResultColumn, Select, SelectBody, SelectTable, Set, SortOrder, SortedColumn, Stmt,
     TableConstraint, TableOptions, TransactionType, TriggerCmd, TriggerEvent, TriggerTime, Type,
     TypeField, TypeOperator, TypeParam, TypeSize, UnaryOperator, Update, Upsert, UpsertDo,
     UpsertIndex, Variable, Window, WindowDef, With,
@@ -3514,6 +3514,7 @@ impl<'a> Parser<'a> {
     fn parse_table_option(&mut self, options: &mut TableOptions) -> Result<()> {
         match self.peek()? {
             Some(tok) => match tok.token_type.fallback_id_if_ok() {
+                TK_ID if tok.token_type == TK_PARTITION => Ok(()),
                 TK_WITHOUT => {
                     let without_tok = eat_assert!(self, TK_WITHOUT);
                     let rowid_tok = eat_expect!(self, TK_ID);
@@ -3567,6 +3568,20 @@ impl<'a> Parser<'a> {
         }
 
         Ok(result)
+    }
+
+    fn parse_partition_spec(&mut self) -> Result<Option<PartitionSpec>> {
+        match self.peek()? {
+            Some(tok) if tok.token_type == TK_PARTITION => {
+                eat_assert!(self, TK_PARTITION);
+                eat_expect!(self, TK_BY);
+                eat_expect!(self, TK_LP);
+                let column = self.parse_nm()?;
+                eat_expect!(self, TK_RP);
+                Ok(Some(PartitionSpec { column }))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn parse_create_table_args(&mut self, tbl_name: &QualifiedName) -> Result<CreateTableBody> {
@@ -3633,6 +3648,7 @@ impl<'a> Parser<'a> {
 
                 eat_expect!(self, TK_RP);
                 let options = self.parse_table_options()?;
+                let partition = self.parse_partition_spec()?;
 
                 // strict check: every column must have a datatype specified.
                 // Type names are validated later in the translator to allow custom types.
@@ -3658,6 +3674,7 @@ impl<'a> Parser<'a> {
                     columns,
                     constraints,
                     options,
+                    partition,
                 })
             }
             _ => unreachable!(),
@@ -11681,6 +11698,7 @@ mod tests {
                         ],
                         constraints: vec![],
                         options: TableOptions::empty(),
+                        partition: None,
                     },
                 })],
             ),
@@ -11723,6 +11741,7 @@ mod tests {
                         ],
                         constraints: vec![],
                         options: TableOptions::empty(),
+                        partition: None,
                     },
                 })],
             ),
@@ -11795,6 +11814,7 @@ mod tests {
                             },
                         ],
                         options: TableOptions { without_rowid_text: None, strict_text: Some("STRICT".to_string()) },
+                        partition: None,
                     },
                 })],
             ),
@@ -11854,6 +11874,7 @@ mod tests {
                             },
                         ],
                         options: TableOptions { without_rowid_text: Some("WITHOUT ROWID".to_string()), strict_text: None },
+                        partition: None,
                     },
                 })],
             ),
@@ -11894,6 +11915,7 @@ mod tests {
                             },
                         ],
                         options: TableOptions::empty(),
+                        partition: None,
                     },
                 })],
             ),
@@ -11958,6 +11980,7 @@ mod tests {
                             },
                         ],
                         options: TableOptions::empty(),
+                        partition: None,
                     },
                 })],
             ),
@@ -13031,6 +13054,7 @@ mod tests {
                         ],
                         constraints: vec![],
                         options: TableOptions::empty(),
+                        partition: None,
                     },
                 })],
             ),
@@ -13138,6 +13162,21 @@ mod tests {
         } else {
             panic!("expected CreateType");
         }
+    }
+
+    #[test]
+    fn test_parse_time_partitioned_table() {
+        let sql =
+            b"CREATE TABLE events(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL) PARTITION BY (ts)";
+        let cmd = Parser::new(sql).next().unwrap().unwrap();
+        let Cmd::Stmt(Stmt::CreateTable { body, .. }) = cmd else {
+            panic!("expected CREATE TABLE");
+        };
+        let CreateTableBody::ColumnsAndConstraints { partition, .. } = body else {
+            panic!("expected column table definition");
+        };
+        let partition = partition.expect("partition specification must be preserved");
+        assert_eq!(partition.column.as_str(), "ts");
     }
 
     #[test]

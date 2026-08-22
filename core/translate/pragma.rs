@@ -1468,6 +1468,13 @@ fn query_pragma(
             Ok(TransactionMode::None)
         }
         PragmaName::IntegrityCheck => {
+            if database_id == crate::MAIN_DB_ID
+                && connection.db.partition_catalog.has_partitioned_tables()
+            {
+                bail_parse_error!(
+                    "PRAGMA integrity_check is not yet supported for time-partitioned tables"
+                );
+            }
             let max_errors = parse_max_errors_from_value(&value);
             // integrity_check verifies the physical file, so for the main MVCC database use the
             // latest shared schema (which reflects every committed+materialized object) rather
@@ -1488,6 +1495,13 @@ fn query_pragma(
             Ok(TransactionMode::Read)
         }
         PragmaName::QuickCheck => {
+            if database_id == crate::MAIN_DB_ID
+                && connection.db.partition_catalog.has_partitioned_tables()
+            {
+                bail_parse_error!(
+                    "PRAGMA quick_check is not yet supported for time-partitioned tables"
+                );
+            }
             let max_errors = parse_max_errors_from_value(&value);
             let main_schema = (database_id == 0 && connection.mvcc_enabled())
                 .then(|| connection.db.schema.lock().clone());

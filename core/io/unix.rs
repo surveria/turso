@@ -43,6 +43,10 @@ impl Clock for UnixIO {
 }
 
 impl IO for UnixIO {
+    fn supports_time_partition_files(&self) -> bool {
+        true
+    }
+
     fn supports_shared_wal_coordination(&self) -> bool {
         true
     }
@@ -75,6 +79,21 @@ impl IO for UnixIO {
     fn remove_file(&self, path: &str) -> Result<()> {
         std::fs::remove_file(path).map_err(|e| io_error(e, "remove_file"))?;
         Ok(())
+    }
+
+    fn rename_file(&self, from: &str, to: &str) -> Result<()> {
+        std::fs::rename(from, to).map_err(|e| io_error(e, "rename_file"))
+    }
+
+    fn sync_parent_directory(
+        &self,
+        path: &str,
+        completion: Completion,
+        _sync_type: FileSyncType,
+    ) -> Result<Completion> {
+        crate::io::sync_parent_directory_blocking(std::path::Path::new(path))?;
+        completion.complete(0);
+        Ok(completion)
     }
 
     #[instrument(err, skip_all, level = Level::TRACE)]

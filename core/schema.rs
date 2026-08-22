@@ -1804,6 +1804,12 @@ impl Schema {
                 unparsed_sql_from_index.root_page,
                 table.as_ref(),
             )?;
+            if table.partition_spec.is_some() && index.index_method.is_some() {
+                return Err(LimboError::Corrupt(format!(
+                    "partitioned table '{}' uses unsupported custom index method '{}'",
+                    table.name, index.name
+                )));
+            }
             if mvcc_enabled {
                 if let Some(index_method) = index.index_method.as_ref() {
                     crate::index_method::ensure_mvcc_support(&index_method.definition(), false)?;
@@ -1985,6 +1991,7 @@ impl Schema {
             let table = Arc::new(Table::BTree(Arc::new(BTreeTable {
                 name: view_name.clone(),
                 root_page: main_root,
+                source_sql: None,
                 columns: cols,
                 primary_key_columns: vec![],
                 has_rowid: true,
@@ -1994,6 +2001,7 @@ impl Schema {
                 check_constraints: vec![],
                 rowid_alias_conflict_clause: None,
                 unique_sets: vec![],
+                partition_spec: None,
                 has_virtual_columns: false,
                 logical_to_physical_map,
                 column_dependencies: Default::default(),
@@ -2719,6 +2727,7 @@ impl TryClone for BTreeTable {
         Ok(Self {
             root_page: self.root_page,
             name: self.name.clone(),
+            source_sql: self.source_sql.clone(),
             primary_key_columns: self.primary_key_columns.try_clone()?,
             columns: self.columns.try_clone()?,
             has_rowid: self.has_rowid,
@@ -2728,6 +2737,7 @@ impl TryClone for BTreeTable {
             foreign_keys: self.foreign_keys.try_clone()?,
             check_constraints: self.check_constraints.try_clone()?,
             rowid_alias_conflict_clause: self.rowid_alias_conflict_clause,
+            partition_spec: self.partition_spec.clone(),
             has_virtual_columns: self.has_virtual_columns,
             logical_to_physical_map: self.logical_to_physical_map.try_clone()?,
             column_dependencies: Default::default(),
@@ -3317,6 +3327,8 @@ impl GeneratedColGraph {
 pub struct BTreeTable {
     pub root_page: i64,
     pub name: String,
+    /// Original sqlite_schema SQL when this table was loaded from disk.
+    source_sql: Option<String>,
     pub primary_key_columns: Vec<(String, SortOrder)>,
     columns: Vec<Column>,
     pub has_rowid: bool,
@@ -3328,6 +3340,8 @@ pub struct BTreeTable {
     /// ON CONFLICT clause for the INTEGER PRIMARY KEY constraint.
     /// Stored here because rowid-alias PKs have their UniqueSet removed.
     pub rowid_alias_conflict_clause: Option<ResolveType>,
+    /// Time column selecting the physical database partition for this logical table.
+    pub partition_spec: Option<ast::PartitionSpec>,
     pub has_virtual_columns: bool,
     pub logical_to_physical_map: Vec<usize>,
     column_dependencies: ResetOnClone<OnceLock<GeneratedColGraph>>,
@@ -3364,6 +3378,47 @@ impl Drop for ColumnsMut<'_> {
 }
 
 impl BTreeTable {
+    fn validate_partition_spec(&self) -> Result<()> {
+        let Some(spec) = self.partition_spec.as_ref() else {
+            return Ok(());
+        };
+        if normalize_ident(&self.name) == crate::partition::PARTITION_METADATA_TABLE {
+            crate::bail_parse_error!(
+                "table name '{}' is reserved by native time partitioning",
+                self.name
+            );
+        }
+        if !self.has_rowid {
+            crate::bail_parse_error!("time-partitioned WITHOUT ROWID tables are not supported");
+        }
+        let Some((_, column)) = self.get_column(spec.column.as_str()) else {
+            crate::bail_parse_error!(
+                "partition column '{}' does not exist in table {}",
+                spec.column.as_str(),
+                self.name
+            );
+        };
+        if column.affinity() != Affinity::Integer {
+            crate::bail_parse_error!(
+                "partition column '{}' must have INTEGER affinity",
+                spec.column.as_str()
+            );
+        }
+        if column.is_generated() {
+            crate::bail_parse_error!(
+                "partition column '{}' cannot be generated",
+                spec.column.as_str()
+            );
+        }
+        if !column.notnull() && !column.is_rowid_alias() {
+            crate::bail_parse_error!(
+                "partition column '{}' must be NOT NULL",
+                spec.column.as_str()
+            );
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         root_page: i64,
@@ -3383,6 +3438,7 @@ impl BTreeTable {
         Self {
             root_page,
             name,
+            source_sql: None,
             primary_key_columns,
             columns,
             has_rowid,
@@ -3392,6 +3448,7 @@ impl BTreeTable {
             foreign_keys,
             check_constraints,
             rowid_alias_conflict_clause,
+            partition_spec: None,
             has_virtual_columns,
             logical_to_physical_map,
             column_dependencies: Default::default(),
@@ -3600,7 +3657,9 @@ impl BTreeTable {
         let cmd = parser.next_cmd()?;
         match cmd {
             Some(Cmd::Stmt(Stmt::CreateTable { tbl_name, body, .. })) => {
-                Self::from_create_table_ast(&tbl_name, &body, root_page)
+                let mut table = Self::from_create_table_ast(&tbl_name, &body, root_page)?;
+                table.source_sql = Some(sql.to_string());
+                Ok(table)
             }
             Some(Cmd::Stmt(Stmt::CreateVirtualTable(vtab))) => Err(LimboError::Corrupt(format!(
                 "sqlite_schema root_page must be 0 for virtual table {}, got {root_page}",
@@ -3800,6 +3859,29 @@ impl BTreeTable {
         }
 
         sql
+    }
+
+    /// Render the ordinary table stored inside a daily physical database.
+    /// The committed sqlite_schema SQL is reparsed so all constraints and
+    /// collations are preserved; only the logical PARTITION BY clause is removed.
+    pub(crate) fn physical_partition_sql(&self) -> Result<String> {
+        let Some(source_sql) = self.source_sql.as_deref() else {
+            return Ok(self.to_sql());
+        };
+        let mut parser = Parser::new(source_sql.as_bytes());
+        let Some(Cmd::Stmt(mut stmt @ Stmt::CreateTable { .. })) = parser.next_cmd()? else {
+            return Err(LimboError::Corrupt(format!(
+                "partitioned table '{}' has invalid sqlite_schema SQL: {source_sql}",
+                self.name
+            )));
+        };
+        let Stmt::CreateTable { body, .. } = &mut stmt else {
+            unreachable!();
+        };
+        if let CreateTableBody::ColumnsAndConstraints { partition, .. } = body {
+            *partition = None;
+        }
+        Ok(stmt.to_string())
     }
 
     fn is_without_rowid_inline_pk(&self, column: &Column) -> bool {
@@ -4460,6 +4542,7 @@ pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> R
             columns,
             constraints,
             options,
+            partition: _,
         } => {
             has_rowid = !options.contains_without_rowid();
             is_strict = options.contains_strict();
@@ -4968,6 +5051,7 @@ pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> R
     let mut table = BTreeTable {
         root_page,
         name: table_name,
+        source_sql: None,
         has_rowid,
         primary_key_columns,
         has_autoincrement,
@@ -5017,6 +5101,10 @@ pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> R
         },
         check_constraints,
         rowid_alias_conflict_clause,
+        partition_spec: match body {
+            CreateTableBody::ColumnsAndConstraints { partition, .. } => partition.clone(),
+            CreateTableBody::AsSelect(_) => None,
+        },
         has_virtual_columns: false,
         logical_to_physical_map: vec![],
         column_dependencies: Default::default(),
@@ -5046,6 +5134,7 @@ pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> R
         &table.primary_key_columns,
         table.has_rowid,
     );
+    table.validate_partition_spec()?;
     Ok(table)
 }
 
@@ -5700,6 +5789,7 @@ pub fn sqlite_schema_table() -> Result<BTreeTable> {
     Ok(BTreeTable {
         root_page: 1,
         name: "sqlite_schema".to_string(),
+        source_sql: None,
         has_rowid: true,
         is_strict: false,
         has_autoincrement: false,
@@ -5709,6 +5799,7 @@ pub fn sqlite_schema_table() -> Result<BTreeTable> {
         check_constraints: try_vec![]?,
         rowid_alias_conflict_clause: None,
         unique_sets: try_vec![]?,
+        partition_spec: None,
         has_virtual_columns: false,
         logical_to_physical_map,
         column_dependencies: Default::default(),
@@ -6196,6 +6287,45 @@ mod tests {
     use crate::alloc::vec;
 
     #[test]
+    fn partition_column_is_validated_during_schema_loading() -> Result<()> {
+        let table = BTreeTable::from_sql(
+            "CREATE TABLE events(ts INTEGER NOT NULL, payload TEXT) PARTITION BY (ts)",
+            2,
+        )?;
+        assert_eq!(table.partition_spec.as_ref().unwrap().column.as_str(), "ts");
+        assert_eq!(
+            table.to_sql(),
+            "CREATE TABLE events (ts INTEGER NOT NULL, payload TEXT)"
+        );
+
+        for (sql, expected) in [
+            (
+                "CREATE TABLE events(ts INTEGER NOT NULL) PARTITION BY (missing)",
+                "does not exist",
+            ),
+            (
+                "CREATE TABLE events(ts TEXT NOT NULL) PARTITION BY (ts)",
+                "INTEGER affinity",
+            ),
+            (
+                "CREATE TABLE events(ts INTEGER) PARTITION BY (ts)",
+                "must be NOT NULL",
+            ),
+            (
+                "CREATE TABLE events(base INTEGER, ts INTEGER AS (base)) PARTITION BY (ts)",
+                "cannot be generated",
+            ),
+        ] {
+            let err = BTreeTable::from_sql(sql, 2).unwrap_err();
+            assert!(
+                err.to_string().contains(expected),
+                "expected {expected:?} in {err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     pub fn test_has_rowid_true() -> Result<()> {
         let sql = r#"CREATE TABLE t1 (a INTEGER PRIMARY KEY, b TEXT);"#;
         let table = BTreeTable::from_sql(sql, 0)?;
@@ -6654,6 +6784,7 @@ mod tests {
         let table = BTreeTable {
             root_page: 0,
             name: "t1".to_string(),
+            source_sql: None,
             has_rowid: true,
             is_strict: false,
             has_autoincrement: false,
@@ -6663,6 +6794,7 @@ mod tests {
             foreign_keys: vec![],
             check_constraints: vec![],
             rowid_alias_conflict_clause: None,
+            partition_spec: None,
             has_virtual_columns: false,
             logical_to_physical_map,
             column_dependencies: Default::default(),

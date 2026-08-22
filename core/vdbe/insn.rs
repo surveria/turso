@@ -1125,6 +1125,9 @@ pub enum Insn {
         record_reg: usize, // P2 the register containing the record to insert
         unpacked_start: Option<usize>, // P3 the index of the first register for the unpacked key
         unpacked_count: Option<u32>, // P4 # of unpacked values in the key in P2
+        /// Register containing the timestamp used to choose a daily database.
+        /// Set only for persistent indexes of time-partitioned tables.
+        partition_key_reg: Option<usize>,
         flags: IdxInsertFlags, // TODO: optimization
     },
 

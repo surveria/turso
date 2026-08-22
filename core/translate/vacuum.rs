@@ -25,6 +25,13 @@ pub fn translate_vacuum(
     connection: Arc<Connection>,
 ) -> Result<()> {
     let schema_name = schema_name.map_or_else(|| "main".to_string(), |n| n.as_str().to_string());
+    if schema_name.eq_ignore_ascii_case("main")
+        && connection.db.partition_catalog.has_partitioned_tables()
+    {
+        bail_parse_error!(
+            "VACUUM is not yet supported while the main database contains time-partitioned tables"
+        );
+    }
     match into {
         Some(dest_expr) => {
             // VACUUM INTO 'path' - create compacted copy at destination

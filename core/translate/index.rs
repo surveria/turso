@@ -154,6 +154,9 @@ pub fn translate_create_index(
     let Some(tbl) = table.btree() else {
         crate::bail_parse_error!("virtual tables may not be indexed");
     };
+    if tbl.partition_spec.is_some() && using.is_some() {
+        bail_parse_error!("custom index methods are not supported on partitioned tables");
+    }
     if !tbl.has_rowid {
         bail_parse_error!("CREATE INDEX on WITHOUT ROWID tables is not supported");
     }
@@ -441,6 +444,7 @@ fn emit_refill_index(
             record_reg,
             unpacked_start: Some(start_reg),
             unpacked_count: Some((columns.len() + 1) as u32),
+            partition_key_reg: None,
             flags: IdxInsertFlags::new().use_seek(false),
         });
 
@@ -550,17 +554,31 @@ fn emit_refill_index(
         });
         program.preassign_label_to_next_insn(loop_end_label);
 
+        let clear_partitioned_index = clear_existing_root.is_some() && tbl.partition_spec.is_some();
         if let Some(root) = clear_existing_root {
-            program.emit_insn(Insn::ClearBtree {
+            if clear_partitioned_index {
+                program.emit_insn(Insn::OpenWrite {
+                    cursor_id: index_cursor_id,
+                    root_page: index_root_page,
+                    db: database_id,
+                });
+                program.emit_insn(Insn::ResetSorter {
+                    cursor_id: index_cursor_id,
+                });
+            } else {
+                program.emit_insn(Insn::ClearBtree {
+                    db: database_id,
+                    root,
+                });
+            }
+        }
+        if !clear_partitioned_index {
+            program.emit_insn(Insn::OpenWrite {
+                cursor_id: index_cursor_id,
+                root_page: index_root_page,
                 db: database_id,
-                root,
             });
         }
-        program.emit_insn(Insn::OpenWrite {
-            cursor_id: index_cursor_id,
-            root_page: index_root_page,
-            db: database_id,
-        });
 
         let sorted_loop_start = program.allocate_label();
         let sorted_loop_end = program.allocate_label();
@@ -609,6 +627,7 @@ fn emit_refill_index(
             record_reg: content_reg,
             unpacked_start: None,
             unpacked_count: None,
+            partition_key_reg: None,
             flags: IdxInsertFlags::new().use_seek(false),
         });
         program.emit_insn(Insn::SorterNext {

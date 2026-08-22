@@ -901,6 +901,11 @@ pub fn translate_alter_table(
     let Some(original_btree) = table.btree() else {
         crate::bail_parse_error!("ALTER TABLE is only supported for BTree tables");
     };
+    if original_btree.partition_spec.is_some() {
+        crate::bail_parse_error!(
+            "ALTER TABLE is not yet supported for time-partitioned tables; create a new table and copy the data instead"
+        );
+    }
 
     // Check if this table has dependent materialized views
     let dependent_views = resolver.with_schema(database_id, |s| {

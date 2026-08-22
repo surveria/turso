@@ -393,6 +393,10 @@ impl IO for WindowsIOCP {
         std::fs::remove_file(file_path).map_err(|e| io_error(e, "remove-file"))
     }
 
+    fn rename_file(&self, from: &str, to: &str) -> Result<()> {
+        std::fs::rename(from, to).map_err(|e| io_error(e, "rename-file"))
+    }
+
     #[instrument(err, skip_all, level = Level::TRACE)]
     fn cancel(&self, completions: &[Completion]) -> Result<()> {
         for cmpl in completions {

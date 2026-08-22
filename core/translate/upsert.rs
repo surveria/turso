@@ -1246,6 +1246,15 @@ pub fn emit_upsert(
                 record_reg: pending.record_reg,
                 unpacked_start: Some(pending.ins_start),
                 unpacked_count: Some((k + 1) as u32),
+                partition_key_reg: table.btree().and_then(|table| {
+                    let spec = table.partition_spec.as_ref()?;
+                    let (column_index, column) = table.get_column(spec.column.as_str())?;
+                    Some(if column.is_rowid_alias() {
+                        new_rowid
+                    } else {
+                        layout.to_register(new_start, column_index)
+                    })
+                }),
                 flags: IdxInsertFlags::new().nchange(true),
             });
 

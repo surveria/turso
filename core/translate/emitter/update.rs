@@ -2238,6 +2238,15 @@ fn emit_update_insns<'a>(
             record_reg: ctx.record_reg,
             unpacked_start: Some(ctx.idx_start_reg),
             unpacked_count: Some((ctx.num_cols + 1) as u32),
+            partition_key_reg: target_table.table.btree().and_then(|table| {
+                let spec = table.partition_spec.as_ref()?;
+                let (column_index, column) = table.get_column(spec.column.as_str())?;
+                Some(if column.is_rowid_alias() {
+                    effective_rowid_reg
+                } else {
+                    layout.to_register(start, column_index)
+                })
+            }),
             flags: IdxInsertFlags::new().nchange(true),
         });
 
