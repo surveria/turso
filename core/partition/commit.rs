@@ -1598,14 +1598,14 @@ mod tests {
         let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
         let catalog = super::super::PartitionCatalog::for_database_path("main.db");
         catalog
-            .configure_paths("archive", "{date}/plugin-a/data{range_suffix}.db")
+            .configure_paths("archive", "{timestamp}/plugin-a/data-{range_duration}.db")
             .unwrap();
         let paths = catalog.recovery_paths();
         let range = PartitionRange {
             start: 0,
-            end: super::super::DAY_MICROS,
+            end: 15 * 60 * 1_000_000,
         };
-        let mut partition = entry("archive/1970-01-01/plugin-a/data.db-wal", 4096, 32);
+        let mut partition = entry("archive/0/plugin-a/data-15m.db-wal", 4096, 32);
         partition.range = Some(range);
         let mut staged = partition.patch.frame.as_slice().to_vec();
         staged[4..8].fill(0);
@@ -1637,7 +1637,7 @@ mod tests {
         );
 
         let mut wrong_plugin = partition;
-        wrong_plugin.wal_path = "archive/1970-01-01/plugin-b/data.db-wal".to_string();
+        wrong_plugin.wal_path = "archive/0/plugin-b/data-15m.db-wal".to_string();
         let decoded = parse_manifest(&encode_manifest(&[wrong_plugin]).unwrap()).unwrap();
         assert!(matches!(
             validate_recovery_paths("main.db", "main.db-wal", &paths, &decoded),

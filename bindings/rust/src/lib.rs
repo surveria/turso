@@ -208,10 +208,12 @@ impl Builder {
     /// Configure the root and relative template for physical time-range files.
     ///
     /// The template may use `{partition}`, calendar fields such as `{date}`,
-    /// exact `{range_start}` and `{range_end}` boundaries, and
-    /// `{range_suffix}`. A date plus `{range_suffix}` gives friendly daily
-    /// names while remaining unique after an interval change. Apply the same
-    /// configuration on every fresh open.
+    /// exact `{range_start}` and `{range_end}` boundaries, `{range_suffix}`,
+    /// Unix-second `{timestamp}`, and duration fields such as
+    /// `{range_duration}` or `{range_duration_minutes}`. A date plus
+    /// `{range_suffix}`, or a whole-second timestamp plus duration, remains
+    /// unique after an interval change. Apply the same configuration on every
+    /// fresh open.
     pub fn time_partition_paths(
         mut self,
         directory: impl Into<std::path::PathBuf>,

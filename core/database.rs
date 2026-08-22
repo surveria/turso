@@ -3353,6 +3353,8 @@ impl Database {
     /// A production-friendly mask is
     /// `{date}/camera-17/data{range_suffix}.db`: daily files retain the short
     /// `data.db` name, while smaller intervals get exact range boundaries.
+    /// `{timestamp}/camera-17/data-{range_duration}.db` instead uses signed
+    /// Unix seconds and a compact duration such as `15m`, `2h`, or `1d`.
     pub fn configure_time_partition_paths(
         &self,
         directory: impl Into<std::path::PathBuf>,

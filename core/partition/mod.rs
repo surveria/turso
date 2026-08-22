@@ -35,6 +35,17 @@ use turso_parser::parser::Parser;
 
 /// Number of microseconds in a UTC day.
 pub const DAY_MICROS: i64 = 86_400_000_000;
+const HOUR_MICROS: i64 = 3_600_000_000;
+const MINUTE_MICROS: i64 = 60_000_000;
+const SECOND_MICROS: i64 = 1_000_000;
+const MILLISECOND_MICROS: i64 = 1_000;
+
+const EXPLICIT_DURATION_PLACEHOLDERS: [(&str, i64, &str); 4] = [
+    ("{range_duration_seconds}", SECOND_MICROS, "seconds"),
+    ("{range_duration_minutes}", MINUTE_MICROS, "minutes"),
+    ("{range_duration_hours}", HOUR_MICROS, "hours"),
+    ("{range_duration_days}", DAY_MICROS, "days"),
+];
 
 pub(crate) const PARTITION_METADATA_TABLE: &str = "turso_time_partition_metadata";
 const PARTITION_FORMAT_VERSION: i64 = 1;
@@ -189,6 +200,7 @@ impl TimePartitionConfig {
             ));
         }
         self.path_template.validate()?;
+        self.path_template.validate_interval(self.interval_micros)?;
         Ok(())
     }
 
@@ -224,7 +236,9 @@ impl TimePartitionConfig {
 /// `{date}` is the UTC date at the start of the range. `{range_suffix}` is
 /// empty for an aligned UTC day and contains exact boundaries for every other
 /// range. Thus `{date}/camera-17/data{range_suffix}.db` produces a friendly
-/// daily path while remaining safe if the interval later changes.
+/// daily path while remaining safe if the interval later changes. `{timestamp}`
+/// is the signed Unix timestamp in whole UTC seconds, while duration fields
+/// describe `range_end - range_start`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PartitionPathTemplate {
     source: String,
@@ -257,6 +271,12 @@ impl PartitionPathTemplate {
             "{range_start}",
             "{range_end}",
             "{range_suffix}",
+            "{timestamp}",
+            "{range_duration}",
+            "{range_duration_seconds}",
+            "{range_duration_minutes}",
+            "{range_duration_hours}",
+            "{range_duration_days}",
         ];
         let mut rest = self.source.as_str();
         while let Some(next_brace) = rest.find(['{', '}']) {
@@ -282,16 +302,9 @@ impl PartitionPathTemplate {
             rest = &after_open[close + 1..];
         }
 
-        let exact_boundaries =
-            self.source.contains("{range_start}") && self.source.contains("{range_end}");
-        let friendly_unique = self.source.contains("{range_suffix}")
-            && (self.source.contains("{date}")
-                || (self.source.contains("{year}")
-                    && self.source.contains("{month}")
-                    && self.source.contains("{day}")));
-        if !self.source.contains("{partition}") && !exact_boundaries && !friendly_unique {
+        if !self.has_exact_range_identity() && !self.has_timestamp_duration_identity() {
             return Err(LimboError::InvalidArgument(
-                "time partition path template must contain {partition}, both {range_start} and {range_end}, or a UTC date plus {range_suffix} so interval changes cannot reuse a path"
+                "time partition path template must contain {partition}, both {range_start} and {range_end}, a UTC date plus {range_suffix}, or {timestamp} plus a duration so interval changes cannot reuse a path"
                     .to_string(),
             ));
         }
@@ -303,7 +316,7 @@ impl PartitionPathTemplate {
             },
             PartitionRange {
                 start: 0,
-                end: 3_600_000_000,
+                end: 2 * DAY_MICROS,
             },
         ] {
             let rendered = self.render_unchecked(range)?;
@@ -312,11 +325,72 @@ impl PartitionPathTemplate {
         Ok(())
     }
 
+    fn has_exact_range_identity(&self) -> bool {
+        let exact_boundaries =
+            self.source.contains("{range_start}") && self.source.contains("{range_end}");
+        let friendly_unique = self.source.contains("{range_suffix}")
+            && (self.source.contains("{date}")
+                || (self.source.contains("{year}")
+                    && self.source.contains("{month}")
+                    && self.source.contains("{day}")));
+        self.source.contains("{partition}") || exact_boundaries || friendly_unique
+    }
+
+    fn has_timestamp_duration_identity(&self) -> bool {
+        self.source.contains("{timestamp}")
+            && (self.source.contains("{range_duration}")
+                || EXPLICIT_DURATION_PLACEHOLDERS
+                    .iter()
+                    .any(|(placeholder, _, _)| self.source.contains(placeholder)))
+    }
+
+    fn validate_interval(&self, interval_micros: i64) -> Result<()> {
+        if !self.has_exact_range_identity()
+            && self.has_timestamp_duration_identity()
+            && interval_micros % SECOND_MICROS != 0
+        {
+            return Err(LimboError::InvalidArgument(format!(
+                "time partition interval {interval_micros} microseconds must be a whole number of seconds when {{timestamp}} provides the range identity"
+            )));
+        }
+        for (placeholder, unit_micros, unit_name) in EXPLICIT_DURATION_PLACEHOLDERS {
+            if self.source.contains(placeholder) && interval_micros % unit_micros != 0 {
+                return Err(LimboError::InvalidArgument(format!(
+                    "time partition interval {interval_micros} microseconds is not a whole number of {unit_name} required by {placeholder}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn render(&self, range: PartitionRange) -> Result<PathBuf> {
         range.validate()?;
+        self.validate_range(range)?;
         let rendered = self.render_unchecked(range)?;
         validate_relative_partition_path(&rendered)?;
         Ok(rendered)
+    }
+
+    fn validate_range(&self, range: PartitionRange) -> Result<()> {
+        let duration_micros = range_duration_micros(range)?;
+        if !self.has_exact_range_identity()
+            && self.has_timestamp_duration_identity()
+            && (range.start % SECOND_MICROS != 0 || duration_micros % SECOND_MICROS != 0)
+        {
+            return Err(LimboError::InvalidArgument(format!(
+                "time partition range [{}, {}) must start on a whole UTC second and span whole seconds when {{timestamp}} provides the range identity",
+                range.start, range.end
+            )));
+        }
+        for (placeholder, unit_micros, unit_name) in EXPLICIT_DURATION_PLACEHOLDERS {
+            if self.source.contains(placeholder) && duration_micros % unit_micros != 0 {
+                return Err(LimboError::InvalidArgument(format!(
+                    "time partition range [{}, {}) is not a whole number of {unit_name} required by {placeholder}",
+                    range.start, range.end
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Fast lexical filter used before reading sidecars in a shared root. It
@@ -341,22 +415,31 @@ impl PartitionPathTemplate {
     }
 
     fn render_unchecked(&self, range: PartitionRange) -> Result<PathBuf> {
-        let is_utc_day = range.end.checked_sub(range.start) == Some(DAY_MICROS)
-            && range.start.rem_euclid(DAY_MICROS) == 0;
+        let duration_micros = range_duration_micros(range)?;
+        let is_utc_day = duration_micros == DAY_MICROS && range.start.rem_euclid(DAY_MICROS) == 0;
         let range_suffix = if is_utc_day {
             String::new()
         } else {
             format!("-segment-{}_{}", range.start, range.end)
         };
         let partition = partition_database_file_name(range)?;
+        let timestamp = range.start.div_euclid(SECOND_MICROS).to_string();
         let mut rendered = self.source.clone();
         for (placeholder, value) in [
             ("{partition}", partition),
             ("{range_start}", range.start.to_string()),
             ("{range_end}", range.end.to_string()),
             ("{range_suffix}", range_suffix),
+            ("{timestamp}", timestamp),
+            ("{range_duration}", compact_range_duration(duration_micros)),
         ] {
             rendered = rendered.replace(placeholder, &value);
+        }
+        for (placeholder, unit_micros, _) in EXPLICIT_DURATION_PLACEHOLDERS {
+            if rendered.contains(placeholder) {
+                rendered =
+                    rendered.replace(placeholder, &(duration_micros / unit_micros).to_string());
+            }
         }
         let calendar_placeholders = [
             "{date}", "{year}", "{month}", "{day}", "{hour}", "{minute}", "{second}",
@@ -365,8 +448,8 @@ impl PartitionPathTemplate {
             .iter()
             .any(|placeholder| rendered.contains(placeholder))
         {
-            let seconds = range.start.div_euclid(1_000_000);
-            let micros = range.start.rem_euclid(1_000_000) as u32;
+            let seconds = range.start.div_euclid(SECOND_MICROS);
+            let micros = range.start.rem_euclid(SECOND_MICROS) as u32;
             let start =
                 DateTime::<Utc>::from_timestamp(seconds, micros * 1_000).ok_or_else(|| {
                     LimboError::InvalidArgument(format!(
@@ -388,6 +471,30 @@ impl PartitionPathTemplate {
         }
         Ok(PathBuf::from(rendered))
     }
+}
+
+fn range_duration_micros(range: PartitionRange) -> Result<i64> {
+    range.end.checked_sub(range.start).ok_or_else(|| {
+        LimboError::InvalidArgument(format!(
+            "time partition range [{}, {}) duration overflows microseconds",
+            range.start, range.end
+        ))
+    })
+}
+
+fn compact_range_duration(duration_micros: i64) -> String {
+    for (unit_micros, suffix) in [
+        (DAY_MICROS, "d"),
+        (HOUR_MICROS, "h"),
+        (MINUTE_MICROS, "m"),
+        (SECOND_MICROS, "s"),
+        (MILLISECOND_MICROS, "ms"),
+    ] {
+        if duration_micros % unit_micros == 0 {
+            return format!("{}{suffix}", duration_micros / unit_micros);
+        }
+    }
+    format!("{duration_micros}us")
 }
 
 fn path_component_matches_template(template: &str, candidate: &str) -> bool {
@@ -1941,6 +2048,113 @@ mod tests {
             hourly,
             Path::new("archive/1970-01-01/camera-17/data-segment-0_3600000000.db")
         );
+    }
+
+    #[test]
+    fn unix_timestamp_and_compact_duration_form_a_unique_path() {
+        let template = PartitionPathTemplate::new(
+            "{timestamp}/data-{range_duration}-{range_duration_minutes}m.db",
+        )
+        .unwrap();
+        let range = PartitionRange {
+            start: 1_700_000_000_000_000,
+            end: 1_700_000_900_000_000,
+        };
+
+        assert_eq!(
+            template.render(range).unwrap(),
+            Path::new("1700000000/data-15m-15m.db")
+        );
+        assert_eq!(
+            template
+                .render(PartitionRange {
+                    start: -900_000_000,
+                    end: 0,
+                })
+                .unwrap(),
+            Path::new("-900/data-15m-15m.db")
+        );
+    }
+
+    #[test]
+    fn compact_duration_uses_the_largest_exact_unit() {
+        let template =
+            PartitionPathTemplate::new("{range_start}_{range_end}_{range_duration}.db").unwrap();
+        for (duration, expected) in [
+            (2 * DAY_MICROS, "2d"),
+            (2 * 60 * 60 * 1_000_000, "2h"),
+            (15 * 60 * 1_000_000, "15m"),
+            (30 * 1_000_000, "30s"),
+            (500 * 1_000, "500ms"),
+            (7, "7us"),
+        ] {
+            let range = PartitionRange {
+                start: 0,
+                end: duration,
+            };
+            let rendered = template.render(range).unwrap();
+            assert!(rendered
+                .to_string_lossy()
+                .ends_with(&format!("_{expected}.db")));
+        }
+    }
+
+    #[test]
+    fn explicit_duration_units_require_an_exact_integer() {
+        let mut config = TimePartitionConfig::daily("archive");
+        config.path_template = PartitionPathTemplate::new(
+            "{timestamp}/data-{range_duration_minutes}m-{range_duration_hours}h.db",
+        )
+        .unwrap();
+        config.interval_micros = 2 * 60 * 60 * 1_000_000;
+        assert!(config.validate().is_ok());
+        assert_eq!(
+            config
+                .path_for_range(config.range_for_timestamp(0).unwrap())
+                .unwrap(),
+            Path::new("archive/0/data-120m-2h.db")
+        );
+
+        config.interval_micros = 90 * 60 * 1_000_000;
+        assert!(config.validate().is_err());
+
+        let catalog = PartitionCatalog::new(TimePartitionConfig::daily("archive")).unwrap();
+        catalog
+            .configure_paths(
+                "archive",
+                "{timestamp}/data-{range_duration_minutes}m-{range_duration_hours}h.db",
+            )
+            .unwrap();
+        catalog
+            .set_interval_micros(2 * 60 * 60 * 1_000_000)
+            .unwrap();
+        assert!(catalog.set_interval_micros(90 * 60 * 1_000_000).is_err());
+        assert_eq!(catalog.interval_micros(), 2 * 60 * 60 * 1_000_000);
+
+        let all_units = PartitionPathTemplate::new(
+            "{range_start}_{range_end}-{range_duration_seconds}s-{range_duration_minutes}m-{range_duration_hours}h-{range_duration_days}d.db",
+        )
+        .unwrap();
+        assert_eq!(
+            all_units
+                .render(PartitionRange {
+                    start: 0,
+                    end: 2 * DAY_MICROS,
+                })
+                .unwrap(),
+            Path::new("0_172800000000-172800s-2880m-48h-2d.db")
+        );
+    }
+
+    #[test]
+    fn second_timestamp_identity_rejects_subsecond_intervals() {
+        let mut config = TimePartitionConfig::daily("archive");
+        config.path_template =
+            PartitionPathTemplate::new("{timestamp}-{range_duration}.db").unwrap();
+        config.interval_micros = 500_000;
+
+        assert!(config.validate().is_err());
+        assert!(PartitionPathTemplate::new("{timestamp}.db").is_err());
     }
 
     #[test]

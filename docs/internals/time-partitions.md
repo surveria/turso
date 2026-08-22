@@ -41,11 +41,44 @@ connection.set_time_partition_interval_micros(HOUR)?;
 The physical path is configurable independently of the interval. The template
 is relative to a configured root and may contain `{partition}`, `{date}`,
 `{year}`, `{month}`, `{day}`, `{hour}`, `{minute}`, `{second}`,
-`{range_start}`, `{range_end}`, and `{range_suffix}`. A template must preserve
-the exact range identity: use `{partition}`, both exact boundary placeholders,
-or a UTC date together with `{range_suffix}`. The suffix is empty for an exact
-UTC day and contains both boundaries for every other interval, so this example
-keeps friendly daily paths without colliding after an interval change:
+`{range_start}`, `{range_end}`, `{range_suffix}`, `{timestamp}`, and the duration
+fields below.
+
+| Placeholder | Value |
+|---|---|
+| `{timestamp}` | Signed Unix timestamp in whole UTC seconds at the range start |
+| `{range_duration}` | Compact exact duration such as `1d`, `2h`, `15m`, `30s`, `500ms`, or `7us` |
+| `{range_duration_seconds}` | Integer number of seconds |
+| `{range_duration_minutes}` | Integer number of minutes |
+| `{range_duration_hours}` | Integer number of hours |
+| `{range_duration_days}` | Integer number of days |
+
+The compact duration is a stable, case-sensitive filename format rather than
+ISO 8601. It matches `^[1-9][0-9]*(us|ms|s|m|h|d)$`; the renderer chooses the
+largest unit that represents the range exactly. Numeric unit placeholders
+contain no suffix, so a template can write
+`{range_duration_minutes}m` when that form is preferred. A numeric placeholder
+is rejected if the configured interval is not a whole number of that unit.
+Discovery does not reconstruct a range from this human-readable text: the
+durable sidecar remains the authority for the exact microsecond boundaries.
+
+`{range_suffix}` is not a duration. It is empty for an exact UTC day and
+contains both microsecond boundaries for every other range. Keeping this exact
+identity preserves existing templates and prevents collisions. A template must
+identify the exact range using `{partition}`, both boundary placeholders, a UTC
+date plus `{range_suffix}`, or `{timestamp}` plus a duration. When the latter
+pair supplies the identity, the interval must be a whole number of seconds.
+For example, this mask is both readable and safe across interval changes:
+
+```rust,ignore
+let path_template =
+    "{timestamp}/plugin-7/data-{range_duration}-{range_duration_minutes}m.db";
+```
+
+A 15-minute range beginning at Unix timestamp `1787410800` becomes
+`1787410800/plugin-7/data-15m-15m.db`; a two-hour range with the same start uses
+`data-2h-120m.db`, so the overlapping ranges remain distinct. The original
+date-oriented form also remains available:
 
 ```rust,ignore
 let plugin_id = validated_plugin_id();

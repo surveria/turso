@@ -849,6 +849,70 @@ async fn encrypted_time_partitions_follow_runtime_interval_changes() {
 }
 
 #[tokio::test]
+async fn timestamp_and_duration_paths_survive_overlapping_interval_changes() {
+    const FIFTEEN_MINUTES: i64 = 15 * 60 * 1_000_000;
+    const TWO_HOURS: i64 = 2 * 60 * 60 * 1_000_000;
+    let temp = tempfile::tempdir().unwrap();
+    let logical_database = temp.path().join("timestamp-paths.db");
+    let partition_root = temp.path().join("archive");
+    let open = || {
+        Builder::new_local(logical_database.to_str().unwrap()).time_partition_paths(
+            partition_root.clone(),
+            "{timestamp}/plugin-7/data-{range_duration}-{range_duration_minutes}m.db",
+        )
+    };
+
+    {
+        let db = open()
+            .time_partition_interval_micros(FIFTEEN_MINUTES)
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "CREATE TABLE events(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL) PARTITION BY (ts)",
+            (),
+        )
+        .await
+        .unwrap();
+        conn.execute("INSERT INTO events VALUES(1, 1)", ())
+            .await
+            .unwrap();
+        conn.set_time_partition_interval_micros(TWO_HOURS).unwrap();
+        conn.execute("INSERT INTO events VALUES(2, 2)", ())
+            .await
+            .unwrap();
+    }
+
+    for relative in ["0/plugin-7/data-15m-15m.db", "0/plugin-7/data-2h-120m.db"] {
+        let database = partition_root.join(relative);
+        assert!(database.exists(), "{} was not created", database.display());
+        assert!(database
+            .with_file_name(format!(
+                "{}.tpartition",
+                database.file_name().unwrap().to_string_lossy()
+            ))
+            .exists());
+    }
+
+    let db = open()
+        .time_partition_interval_micros(TWO_HOURS)
+        .build()
+        .await
+        .unwrap();
+    let conn = db.connect().unwrap();
+    let mut rows = conn
+        .query("SELECT id FROM events ORDER BY id", ())
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next().await.unwrap() {
+        ids.push(row.get::<i64>(0).unwrap());
+    }
+    assert_eq!(ids, vec![1, 2]);
+}
+
+#[tokio::test]
 async fn bounded_encrypted_partition_files_reopen_and_delete_as_one_database() {
     const LIMIT: u64 = 64 * 1024;
     const DAILY_ROWS: i64 = 320;
