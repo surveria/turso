@@ -210,6 +210,43 @@ impl Connection {
         conn.last_insert_rowid()
     }
 
+    /// Change the interval used when new time-partition files are created.
+    pub fn set_time_partition_interval_micros(&self, interval_micros: i64) -> Result<()> {
+        self.get_inner_connection()?
+            .set_time_partition_interval_micros(interval_micros)
+            .map_err(Error::from)
+    }
+
+    pub fn time_partition_interval_micros(&self) -> Result<i64> {
+        Ok(self
+            .get_inner_connection()?
+            .time_partition_interval_micros())
+    }
+
+    pub fn time_partitions(&self) -> Result<Vec<turso_core::PartitionRange>> {
+        self.get_inner_connection()?
+            .time_partitions()
+            .map_err(Error::from)
+    }
+
+    pub fn delete_time_partition(
+        &self,
+        timestamp_micros: i64,
+    ) -> Result<turso_core::PartitionRange> {
+        self.get_inner_connection()?
+            .delete_time_partition(timestamp_micros)
+            .map_err(Error::from)
+    }
+
+    pub fn delete_time_partition_range(
+        &self,
+        range: turso_core::PartitionRange,
+    ) -> Result<turso_core::PartitionRange> {
+        self.get_inner_connection()?
+            .delete_time_partition_range(range)
+            .map_err(Error::from)
+    }
+
     /// Flush dirty pages to disk.
     /// This will write the dirty pages to the WAL.
     pub fn cacheflush(&self) -> Result<()> {

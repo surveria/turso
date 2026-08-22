@@ -15,6 +15,10 @@ impl GenericIO {
 }
 
 impl IO for GenericIO {
+    fn supports_time_partition_files(&self) -> bool {
+        cfg!(unix)
+    }
+
     #[instrument(skip_all, level = Level::TRACE)]
     fn open_file(&self, path: &str, flags: OpenFlags, direct: bool) -> Result<Arc<dyn File>> {
         trace!("open_file(path = {})", path);
@@ -37,6 +41,22 @@ impl IO for GenericIO {
         trace!("remove_file(path = {})", path);
         std::fs::remove_file(path).map_err(|e| io_error(e, "remove_file"))?;
         Ok(())
+    }
+
+    fn rename_file(&self, from: &str, to: &str) -> Result<()> {
+        std::fs::rename(from, to).map_err(|e| io_error(e, "rename_file"))
+    }
+
+    fn sync_parent_directory(
+        &self,
+        _path: &str,
+        completion: Completion,
+        _sync_type: crate::io::FileSyncType,
+    ) -> Result<Completion> {
+        #[cfg(unix)]
+        crate::io::sync_parent_directory_blocking(std::path::Path::new(_path))?;
+        completion.complete(0);
+        Ok(completion)
     }
 
     #[instrument(err, skip_all, level = Level::TRACE)]

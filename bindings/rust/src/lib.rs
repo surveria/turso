@@ -55,6 +55,7 @@ pub use params::IntoParams;
 
 use std::fmt::Debug;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::task::Poll;
@@ -64,6 +65,7 @@ pub use crate::rows::{Row, Rows};
 
 // Re-export turso_core
 pub use turso_core as core;
+pub use turso_core::PartitionRange;
 
 /// Assert that a type implements both Send and Sync at compile time.
 /// Usage: assert_send_sync!(MyType);
@@ -153,6 +155,7 @@ pub struct Builder {
     enable_mvcc_passive_checkpoint: bool,
     vfs: IoBackend,
     encryption_opts: Option<turso_sdk_kit::rsapi::EncryptionOpts>,
+    time_partition_interval_micros: Option<i64>,
     io: Option<Arc<dyn turso_core::IO>>,
 }
 
@@ -174,6 +177,7 @@ impl Builder {
             enable_mvcc_passive_checkpoint: false,
             vfs: IoBackend::Default,
             encryption_opts: None,
+            time_partition_interval_micros: None,
             io: None,
         }
     }
@@ -185,6 +189,13 @@ impl Builder {
 
     pub fn with_encryption(mut self, opts: turso_sdk_kit::rsapi::EncryptionOpts) -> Self {
         self.encryption_opts = Some(opts);
+        self
+    }
+
+    /// Set the physical interval used for newly created time-partition files.
+    /// Existing files keep their original ranges.
+    pub fn time_partition_interval_micros(mut self, interval_micros: i64) -> Self {
+        self.time_partition_interval_micros = Some(interval_micros);
         self
     }
 
@@ -302,6 +313,7 @@ impl Builder {
     #[allow(unused_variables, clippy::arc_with_non_send_sync)]
     pub async fn build(self) -> Result<Database> {
         let features = self.build_features_string();
+        let time_partition_interval_micros = self.time_partition_interval_micros;
         let db =
             turso_sdk_kit::rsapi::TursoDatabase::new(turso_sdk_kit::rsapi::TursoDatabaseConfig {
                 path: self.path,
@@ -327,6 +339,9 @@ impl Builder {
                 .await
                 .map_err(TursoError::from)?;
         }
+        if let Some(interval_micros) = time_partition_interval_micros {
+            db.set_time_partition_interval_micros(interval_micros)?;
+        }
         Ok(Database { inner: db })
     }
 }
@@ -351,6 +366,18 @@ impl Database {
         let conn = self.inner.connect()?;
         Ok(Connection::create(conn, None))
     }
+
+    pub fn set_time_partition_interval_micros(&self, interval_micros: i64) -> Result<()> {
+        self.inner
+            .set_time_partition_interval_micros(interval_micros)
+            .map_err(Error::from)
+    }
+
+    pub fn time_partition_interval_micros(&self) -> Result<i64> {
+        self.inner
+            .time_partition_interval_micros()
+            .map_err(Error::from)
+    }
 }
 
 /// A prepared statement.
@@ -362,6 +389,7 @@ pub struct Statement {
 
 struct Execute {
     stmt: Statement,
+    sleep: Option<futures_timer::Delay>,
 }
 
 assert_send_sync!(Execute);
@@ -370,12 +398,13 @@ impl Future for Execute {
     type Output = Result<u64>;
 
     fn poll(
-        self: std::pin::Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
-        match self.stmt.step(None, cx)? {
+        let this = self.get_mut();
+        match this.stmt.step(None, cx, &mut this.sleep)? {
             Poll::Ready(_) => {
-                let n_change = self.stmt.inner.lock().unwrap().n_change();
+                let n_change = this.stmt.inner.lock().unwrap().n_change();
                 Poll::Ready(Ok(n_change as u64))
             }
             Poll::Pending => Poll::Pending,
@@ -388,7 +417,15 @@ impl Statement {
         &self,
         columns: Option<usize>,
         cx: &mut std::task::Context<'_>,
+        sleep: &mut Option<futures_timer::Delay>,
     ) -> Poll<Result<Option<Row>>> {
+        if let Some(delay) = sleep.as_mut() {
+            if Pin::new(delay).poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            *sleep = None;
+        }
+
         let mut stmt = self.inner.lock().unwrap();
         match stmt.step(Some(cx.waker()))? {
             turso_sdk_kit::rsapi::TursoStatusCode::Row => {
@@ -407,6 +444,16 @@ impl Statement {
             }
             turso_sdk_kit::rsapi::TursoStatusCode::Done => Poll::Ready(Ok(None)),
             turso_sdk_kit::rsapi::TursoStatusCode::Io => {
+                if let Some(duration) = stmt.take_sleep_duration() {
+                    drop(stmt);
+                    let mut delay = futures_timer::Delay::new(duration);
+                    if Pin::new(&mut delay).poll(cx).is_pending() {
+                        *sleep = Some(delay);
+                    } else {
+                        cx.waker().wake_by_ref();
+                    }
+                    return Poll::Pending;
+                }
                 stmt.run_io()?;
                 if let Some(extra_io) = &self.conn.extra_io {
                     extra_io(cx.waker().clone())?;
@@ -463,7 +510,10 @@ impl Statement {
             }
         }
 
-        let execute = Execute { stmt: self.clone() };
+        let execute = Execute {
+            stmt: self.clone(),
+            sleep: None,
+        };
         execute.await
     }
 

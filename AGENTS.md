@@ -85,6 +85,75 @@ limbo/
 - **[Async I/O Model](docs/agent-guides/async-io-model.md)** - IOResult, state machines, re-entrancy
 - **[MVCC](docs/agent-guides/mvcc.md)** - experimental multi-version concurrency (WIP)
 
+## Shared Development Workflow
+
+### Language And Repository Safety
+
+- Write code comments, runtime logs, and documentation in English.
+- Never commit secrets, credentials, private keys, personal data, or generated
+  reports that are not intentional repository artifacts.
+- Handle returned errors and add enough context to make failures actionable.
+  Do not silently discard failed operations.
+- Before adding a third-party dependency, check its license and update the
+  repository's attribution or notice files when required.
+- When integrating with an external API, verify names, parameters, and behavior
+  against its current primary documentation instead of guessing.
+
+### Tasks, Branches, And Worktrees
+
+- Use the shared local `.agent-tasks` directory as an untracked coordination
+  index for new tasks. Resolve it from any linked worktree with
+  `task_dir="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.agent-tasks"`.
+- Before claiming new work, inspect only the filenames of the 40 most recently
+  modified task records. Open a record only when its filename suggests an
+  overlap or its details are needed for an explicit handoff.
+- Name records
+  `[status]__YYYYMMDDTHHMMSSZ__area__task-slug__agent-id__task-id.md`. Include
+  compact metadata for the owner, objective, branch, worktree, pull request,
+  progress, blockers, and remaining work; never copy secrets or transcripts.
+- Treat `[claimed]`, `[in-progress]`, `[blocked]`, and `[ready]` records as
+  exclusive reservations. Never take over one silently, even if it looks stale.
+  Resume it only when the current conversation created it or its owner explicitly
+  hands it off.
+- Use `[claimed]` during setup, `[in-progress]` while changing the repository,
+  `[blocked]` only for a concrete blocker, `[ready]` while integration is
+  pending, `[done]` after merge and cleanup, and `[cancelled]` when work ends
+  without integration. Rename the record and update its contents together.
+- Give every new task a session-unique owner token, a separate branch based on a
+  freshly fetched `origin/main`, and a separate worktree. Keep the task record
+  current at meaningful checkpoints and leave terminal records as local history.
+- Open a draft pull request early when GitHub is available. Push coherent,
+  descriptive checkpoints so important progress is recoverable; avoid vague
+  commit subjects such as `WIP` or `more fixes`.
+- Keep the pull request in draft while implementation is incomplete. Preserve
+  task branches after completion unless the user explicitly asks to delete one,
+  and remove the completed task worktree after integration.
+- A task already active before these rules were adopted may continue in its
+  explicitly handed-off branch and worktree. Apply the isolation rules to every
+  new task.
+
+### Pull Requests And Merge
+
+- Route every change to `main` through a pull request. Do not push feature work
+  directly to `main`.
+- Keep commits focused and reviewable. Follow the repository's commit-message
+  convention, explain intent and non-obvious tradeoffs, and sign every pull
+  request commit with a GitHub-verified key and author/committer email.
+- A pull request description must state what changed, why, noteworthy decisions
+  or problems, validation performed, and any remaining work or known limits.
+- Mark a pull request ready only when implementation and proportional local
+  validation are complete. Report every planned check as passed, failed, or
+  skipped with a concrete reason.
+- Merge only the exact final head that passed all required CI checks. Prefer the
+  merge queue when the repository provides one.
+- If no merge queue is available, fetch the latest `origin/main`, refresh the
+  branch onto that exact base, push it, wait for fresh required checks, and
+  confirm that `origin/main` has not moved before merging.
+- Use a squash merge with a descriptive subject and body. Do not bypass branch
+  protection or required checks.
+- After merge, fast-forward the local `main` to `origin/main`, confirm their
+  commit IDs match, and confirm the working tree is clean.
+
 ## Commit Messages
 
 Use an optional component scope followed by a lowercase imperative summary with

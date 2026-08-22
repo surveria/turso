@@ -777,6 +777,57 @@ async fn test_encryption() {
 }
 
 #[tokio::test]
+async fn encrypted_time_partitions_follow_runtime_interval_changes() {
+    const FIFTEEN_MINUTES: i64 = 15 * 60 * 1_000_000;
+    const HOUR: i64 = 60 * 60 * 1_000_000;
+    let temp_dir = tempfile::tempdir().unwrap();
+    let db_file = temp_dir.path().join("encrypted-partitions.db");
+    let db_file = db_file.to_str().unwrap();
+    let encryption = EncryptionOpts {
+        hexkey: "b1bbfda4f589dc9daaf004fe21111e00dc00c98237102f5c7002a5669fc76327".to_string(),
+        cipher: "aegis256".to_string(),
+    };
+
+    let db = Builder::new_local(db_file)
+        .experimental_encryption(true)
+        .with_encryption(encryption.clone())
+        .time_partition_interval_micros(FIFTEEN_MINUTES)
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(
+        db.time_partition_interval_micros().unwrap(),
+        FIFTEEN_MINUTES
+    );
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "CREATE TABLE events(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, value TEXT) \
+         PARTITION BY (ts)",
+        (),
+    )
+    .await
+    .unwrap();
+    conn.execute("INSERT INTO events VALUES(1, 1, 'quarter-hour')", ())
+        .await
+        .unwrap();
+    conn.set_time_partition_interval_micros(HOUR).unwrap();
+    conn.execute("INSERT INTO events VALUES(2, 2, 'hour')", ())
+        .await
+        .unwrap();
+    assert_eq!(conn.time_partitions().unwrap().len(), 2);
+
+    let mut rows = conn
+        .query("SELECT id FROM events ORDER BY id", ())
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next().await.unwrap() {
+        ids.push(row.get::<i64>(0).unwrap());
+    }
+    assert_eq!(ids, vec![1, 2]);
+}
+
+#[tokio::test]
 /// This results in a panic if the query isn't correctly reset
 async fn test_query_without_reset_does_not_panic() {
     let tempfile = tempfile::NamedTempFile::new().unwrap();
@@ -1772,6 +1823,41 @@ async fn test_busy_timeout_pragma_does_not_wait_on_unrelated_writer() {
 
     let visible_after_commit = query_i64(&reader, "SELECT val FROM t WHERE id = 1").await;
     assert_eq!(visible_after_commit, 20);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_busy_timeout_lets_executor_release_competing_writer() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("busy-timeout-executor.db");
+    let db = Builder::new_local(db_path.to_str().unwrap())
+        .build()
+        .await
+        .unwrap();
+    let writer = db.connect().unwrap();
+    let contender = db.connect().unwrap();
+
+    writer
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)", ())
+        .await
+        .unwrap();
+    writer.execute("BEGIN IMMEDIATE", ()).await.unwrap();
+    writer.execute("INSERT INTO t VALUES(1)", ()).await.unwrap();
+    contender.busy_timeout(Duration::from_secs(1)).unwrap();
+
+    let started = std::time::Instant::now();
+    let (insert_result, commit_result) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(contender.execute("INSERT INTO t VALUES(2)", ()), async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            writer.execute("COMMIT", ()).await
+        })
+    })
+    .await
+    .expect("busy wait must not block the current-thread executor");
+
+    commit_result.unwrap();
+    insert_result.unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(25));
+    assert_eq!(query_i64(&contender, "SELECT count(*) FROM t").await, 2);
 }
 
 /// Helper: create MVCC-enabled file-backed database with given schema

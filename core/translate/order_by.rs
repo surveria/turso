@@ -695,6 +695,7 @@ impl EmitOrderBy {
                 record_reg: *reg_sorter_data,
                 unpacked_start: None,
                 unpacked_count: None,
+                partition_key_reg: None,
                 flags: IdxInsertFlags::new(),
             });
             program.preassign_label_to_next_insn(skip_label.unwrap());

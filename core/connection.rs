@@ -421,6 +421,30 @@ pub struct Connection {
     pub(crate) temp: TempDbContext,
     /// Attached databases
     pub(super) attached_databases: RwLock<DatabaseCatalog>,
+    /// Internal time-range databases opened by this logical connection. They are
+    /// deliberately separate from SQL ATTACH so schema names never leak into
+    /// user queries or PRAGMA database_list.
+    pub(crate) partition_handles:
+        RwLock<HashMap<crate::partition::PartitionRange, Arc<crate::partition::PartitionHandle>>>,
+    /// Rowid-to-range decisions made by partitioned table cursors and consumed
+    /// by their secondary-index cursors in the same logical transaction.
+    pub(crate) partition_routes: Mutex<HashMap<(String, i64), crate::partition::PartitionRoute>>,
+    /// Time-range snapshot pinned by an explicit transaction. A delete may
+    /// hide a range from new transactions, but a transaction that already saw
+    /// it keeps both its descriptor and lease until COMMIT/ROLLBACK.
+    pub(crate) partition_snapshot_active: AtomicBool,
+    pub(crate) partition_snapshot_descriptors: Mutex<
+        HashMap<crate::partition::PartitionRange, Arc<crate::partition::PartitionDescriptor>>,
+    >,
+    pub(crate) partition_transaction_leases:
+        Mutex<HashMap<crate::partition::PartitionRange, crate::partition::PartitionLease>>,
+    pub(crate) partition_access_guard: Mutex<Option<crate::partition::PartitionAccessGuard>>,
+    /// Pagers enrolled in the current statement savepoint. Partition cursors
+    /// are opened lazily, after the main Transaction opcode has already opened
+    /// the statement savepoint, so they join it here when their first write
+    /// starts.
+    pub(crate) partition_statement_savepoint_active: AtomicBool,
+    pub(crate) partition_statement_savepoint_pagers: Mutex<Vec<Arc<Pager>>>,
     pub(super) query_only: AtomicBool,
     pub(super) vdbe_trace: AtomicBool,
     /// If enabled, the UPDATE/DELETE statements must have a WHERE clause
@@ -535,6 +559,10 @@ pub struct Connection {
     /// MUST be incremented whenever any setting that affects PrepareContext changes,
     /// and this is not currently centralized; each setter bumps the generation individually.
     pub(crate) prepare_context_generation: AtomicU64,
+    /// Last database-scoped partition catalog generation observed by this
+    /// connection. A change invalidates prepared programs that captured a
+    /// different time-range snapshot.
+    pub(crate) partition_catalog_generation: AtomicU64,
     /// Per-connection last-returned value for each sequence (for currval()).
     pub(crate) sequence_currvals: RwLock<HashMap<String, i64>>,
 }
@@ -586,6 +614,13 @@ impl Drop for Connection {
                         if wal.holds_read_lock() {
                             wal.end_read_tx();
                         }
+                    }
+                }
+            });
+            self.with_partition_pagers(|partition_pagers| {
+                for partition_pager in partition_pagers {
+                    if partition_pager.holds_write_lock() || partition_pager.holds_read_lock() {
+                        partition_pager.rollback_attached();
                     }
                 }
             });
@@ -940,6 +975,18 @@ impl Connection {
         prepare_options: &PrepareOptions,
     ) -> Result<(Program, Arc<Pager>, QueryMode)> {
         self.maybe_update_schema();
+        #[cfg(feature = "fs")]
+        {
+            self.db.partition_catalog.rescan_files()?;
+            let generation = self.db.partition_catalog.generation();
+            if self
+                .partition_catalog_generation
+                .swap(generation, Ordering::AcqRel)
+                != generation
+            {
+                self.bump_prepare_context_generation();
+            }
+        }
 
         let syms = self.syms.read();
         let pager = self.pager.load().clone();
@@ -2318,7 +2365,16 @@ impl Connection {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
         let pager = self.pager.load();
-        pager.io.block(|| pager.cacheflush())
+        let mut completions = pager.io.block(|| pager.cacheflush())?;
+        let partition_completions = self.with_partition_pagers(|pagers| {
+            let mut completions = Vec::new();
+            for pager in pagers {
+                completions.extend(pager.io.block(|| pager.cacheflush())?);
+            }
+            Ok::<_, LimboError>(completions)
+        })?;
+        completions.extend(partition_completions);
+        Ok(completions)
     }
 
     pub fn checkpoint(self: &Arc<Self>, mode: CheckpointMode) -> Result<CheckpointResult> {
@@ -2326,6 +2382,12 @@ impl Connection {
         use crate::state_machine::{StateTransition, TransitionResult};
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
+        }
+        if self.db.partition_catalog.has_partitioned_tables() {
+            return Err(LimboError::InvalidArgument(
+                "explicit WAL checkpoint is not yet supported while the main database contains time-partitioned tables; partition WALs are checkpointed automatically"
+                    .to_string(),
+            ));
         }
         // Checkpointing invalidates this connection's cursors and page cache,
         // which breaks any statement suspended mid-execution, so refuse to run
@@ -3298,7 +3360,7 @@ impl Connection {
         Ok(())
     }
 
-    fn apply_page_layout_to_fresh_attach_db(
+    pub(crate) fn apply_page_layout_to_fresh_attach_db(
         &self,
         alias: &str,
         attached_db_pager: &Pager,
@@ -3383,6 +3445,891 @@ impl Connection {
         Ok(())
     }
 
+    pub(crate) fn validate_time_partition_runtime(&self) -> Result<()> {
+        if self.db.is_in_memory_db() {
+            return Err(LimboError::InvalidArgument(
+                "time-partitioned tables require a file-backed database".to_string(),
+            ));
+        }
+        if self.mvcc_enabled() {
+            return Err(LimboError::InvalidArgument(
+                "native time partitions currently require WAL journal mode".to_string(),
+            ));
+        }
+        if self.experimental_multiprocess_wal_enabled() {
+            return Err(LimboError::InvalidArgument(
+                "native time partitions do not yet support multiprocess WAL access".to_string(),
+            ));
+        }
+        if !self.db.io.supports_time_partition_files() {
+            return Err(LimboError::InvalidArgument(
+                "native time partitioning requires an ordinary host-filesystem IO backend"
+                    .to_string(),
+            ));
+        }
+        let pager = self.pager.load();
+        if pager.has_external_page_codec() {
+            return Err(LimboError::InvalidArgument(
+                "native time partitions do not yet support externally encoded databases"
+                    .to_string(),
+            ));
+        }
+        let cipher = self.get_encryption_cipher_mode();
+        let key = self.encryption_key.read();
+        match (cipher, key.as_ref(), pager.is_encryption_ctx_set()) {
+            (None, None, false) | (Some(_), Some(_), true) => {}
+            _ => return Err(LimboError::InvalidArgument(
+                "native time partitions require both a cipher and key for an encrypted database"
+                    .to_string(),
+            )),
+        }
+        Ok(())
+    }
+
+    fn time_partition_encryption_opts(&self) -> Result<Option<EncryptionOpts>> {
+        let Some(cipher) = self.get_encryption_cipher_mode() else {
+            return Ok(None);
+        };
+        let key = self.encryption_key.read();
+        let key = key.as_ref().ok_or_else(|| {
+            LimboError::InvalidArgument(
+                "native time partitions require an encryption key".to_string(),
+            )
+        })?;
+        Ok(Some(EncryptionOpts {
+            cipher: cipher.to_string(),
+            hexkey: hex::encode(key.as_slice()),
+        }))
+    }
+
+    /// Open one physical time-range database and reconcile its ordinary
+    /// table/index schema without blocking the IO loop. Partition handles live outside SQL
+    /// ATTACH and therefore cannot be named by user statements.
+    #[cfg(feature = "fs")]
+    pub(crate) fn ensure_partition_handle_nonblock(
+        self: &Arc<Self>,
+        descriptor: Arc<crate::partition::PartitionDescriptor>,
+        state: &mut crate::partition::PartitionOpenState,
+    ) -> Result<IOResult<Arc<crate::partition::PartitionHandle>>> {
+        use crate::partition::{PartitionHandle, PartitionOpenState};
+
+        loop {
+            match state {
+                PartitionOpenState::Start => {
+                    // Check the live connection before returning a cached
+                    // handle. A journal-mode, codec, or encryption change must
+                    // never bypass the partition compatibility gates merely
+                    // because this range was opened earlier.
+                    self.validate_time_partition_runtime()?;
+                    let schema_generation = self.db.partition_catalog.schema_generation();
+                    let pinned_by_transaction = self
+                        .partition_snapshot_descriptors
+                        .lock()
+                        .get(&descriptor.range())
+                        .is_some_and(|pinned| Arc::ptr_eq(pinned, &descriptor));
+                    if let Some(handle) = self
+                        .partition_handles
+                        .read()
+                        .get(&descriptor.range())
+                        .filter(|handle| {
+                            handle.schema_generation == schema_generation
+                                && Arc::ptr_eq(&handle.descriptor, &descriptor)
+                                && (!handle.descriptor.is_retiring() || pinned_by_transaction)
+                        })
+                        .cloned()
+                    {
+                        return Ok(IOResult::Done(handle));
+                    }
+                    if descriptor.is_retiring() && !pinned_by_transaction {
+                        return Err(LimboError::Busy);
+                    }
+                    let path = descriptor.path();
+                    let parent = path.parent().ok_or_else(|| {
+                        LimboError::InvalidArgument(format!(
+                            "time partition path '{}' has no parent directory",
+                            path.display()
+                        ))
+                    })?;
+                    let directory_exists = parent
+                        .try_exists()
+                        .map_err(|error| io_error(error, "inspect time partition directory"))?;
+                    if !self.db.is_readonly() && !directory_exists {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|error| io_error(error, "create time partition directory"))?;
+                        let parent = parent.to_str().ok_or_else(|| {
+                            LimboError::InvalidArgument(
+                                "time partition directory path is not valid UTF-8".to_string(),
+                            )
+                        })?;
+                        let completion = self.db.io.sync_parent_directory(
+                            parent,
+                            Completion::new_sync(|_| {}),
+                            crate::io::FileSyncType::Fsync,
+                        )?;
+                        *state = PartitionOpenState::SyncDirectory {
+                            completion: completion.clone(),
+                        };
+                        if !completion.finished() {
+                            return Ok(IOResult::IO(crate::types::IOCompletions(completion)));
+                        }
+                        continue;
+                    }
+                    let path = path.to_str().ok_or_else(|| {
+                        LimboError::InvalidArgument(
+                            "time partition path is not valid UTF-8".to_string(),
+                        )
+                    })?;
+                    let mut options = crate::database::OpenOptions::new(self.db.dialect())
+                        .flags(self.db.open_flags)
+                        .db_opts(self.db.opts)
+                        .encryption(self.time_partition_encryption_opts()?);
+                    if let Some(db) =
+                        Database::resolve_default_storage(&self.db.io, path, &mut options, true)?
+                    {
+                        let fresh = !db.initialized();
+                        *state = PartitionOpenState::InitPager {
+                            descriptor: descriptor.clone(),
+                            schema_generation,
+                            db,
+                            fresh,
+                            state: crate::database::InitState::default(),
+                        };
+                    } else {
+                        *state = PartitionOpenState::OpenDatabase {
+                            descriptor: descriptor.clone(),
+                            schema_generation,
+                            state: Box::new(crate::database::OpenDbAsyncState::new()),
+                            options: Box::new(options),
+                        };
+                    }
+                }
+                PartitionOpenState::SyncDirectory { completion } => {
+                    if !completion.finished() {
+                        return Ok(IOResult::IO(crate::types::IOCompletions(
+                            completion.clone(),
+                        )));
+                    }
+                    if !completion.succeeded() {
+                        let error =
+                            completion
+                                .get_error()
+                                .unwrap_or(crate::CompletionError::IOError(
+                                    std::io::ErrorKind::Other,
+                                    "sync time partition directory parent",
+                                ));
+                        return Err(LimboError::CompletionError(error));
+                    }
+                    *state = PartitionOpenState::Start;
+                }
+                PartitionOpenState::OpenDatabase {
+                    descriptor,
+                    schema_generation,
+                    state: open_state,
+                    options,
+                } => {
+                    let path = descriptor.path().to_str().ok_or_else(|| {
+                        LimboError::InvalidArgument(
+                            "time partition path is not valid UTF-8".to_string(),
+                        )
+                    })?;
+                    let db = crate::return_if_io!(Database::open_async(
+                        open_state,
+                        self.db.io.clone(),
+                        path,
+                        options,
+                    ));
+                    let descriptor = descriptor.clone();
+                    let schema_generation = *schema_generation;
+                    let fresh = !db.initialized();
+                    *state = PartitionOpenState::InitPager {
+                        descriptor,
+                        schema_generation,
+                        db,
+                        fresh,
+                        state: crate::database::InitState::default(),
+                    };
+                }
+                PartitionOpenState::InitPager {
+                    descriptor,
+                    schema_generation,
+                    db,
+                    fresh,
+                    state: init_state,
+                } => {
+                    let encryption_key = self.encryption_key.read();
+                    let pager = Arc::new(crate::return_if_io!(db._init_nonblock(
+                        init_state,
+                        encryption_key.as_ref(),
+                        None,
+                    )));
+                    drop(encryption_key);
+                    if *fresh {
+                        self.apply_page_layout_to_fresh_attach_db(
+                            &descriptor.path().display().to_string(),
+                            &pager,
+                            None,
+                        )?;
+                        *state = PartitionOpenState::InitPageOne {
+                            descriptor: descriptor.clone(),
+                            schema_generation: *schema_generation,
+                            db: db.clone(),
+                            pager,
+                        };
+                    } else {
+                        self.reject_initialized_attach_mismatches(
+                            &descriptor.path().display().to_string(),
+                            db,
+                            &pager,
+                        )?;
+                        *state = PartitionOpenState::PrepareSchema {
+                            descriptor: descriptor.clone(),
+                            schema_generation: *schema_generation,
+                            db: db.clone(),
+                            pager,
+                            fresh: false,
+                        };
+                    }
+                }
+                PartitionOpenState::InitPageOne {
+                    descriptor,
+                    schema_generation,
+                    db,
+                    pager,
+                } => {
+                    crate::return_if_io!(pager.maybe_allocate_page1());
+                    *state = PartitionOpenState::PrepareSchema {
+                        descriptor: descriptor.clone(),
+                        schema_generation: *schema_generation,
+                        db: db.clone(),
+                        pager: pager.clone(),
+                        fresh: true,
+                    };
+                }
+                PartitionOpenState::PrepareSchema {
+                    descriptor,
+                    schema_generation,
+                    db,
+                    pager,
+                    fresh,
+                } => {
+                    let encryption_key = self.encryption_key.read().clone();
+                    let child = db._connect_with_pager_and_default_cache_size(
+                        false,
+                        pager.clone(),
+                        encryption_key,
+                        0,
+                    )?;
+                    child.syms.write().extend(&self.syms.read());
+                    let mut tables = self.db.partition_catalog.tables();
+                    tables.sort_by(|left, right| left.name.cmp(&right.name));
+                    let desired_tables: HashMap<_, _> = tables
+                        .iter()
+                        .map(|table| (table.name.as_str(), table))
+                        .collect();
+                    let mut drop_table_statements = Vec::new();
+                    let mut drop_index_statements = Vec::new();
+                    let mut create_statements = Vec::new();
+                    let logical_database = std::fs::canonicalize(&self.db.path)
+                        .unwrap_or_else(|_| std::path::PathBuf::from(&self.db.path));
+                    let logical_database = logical_database.to_str().ok_or_else(|| {
+                        LimboError::InvalidArgument(
+                            "logical database path is not valid UTF-8".to_string(),
+                        )
+                    })?;
+                    let metadata_sql =
+                        crate::partition::metadata_schema_sql(logical_database, descriptor.range());
+                    if !self.db.is_readonly() {
+                        let physical_schema = child.schema.read();
+                        match physical_schema
+                            .get_btree_table(crate::partition::PARTITION_METADATA_TABLE)
+                        {
+                            Some(metadata) => {
+                                let physical_sql = crate::partition::canonical_physical_table_sql(
+                                    &metadata.physical_partition_sql()?,
+                                )?;
+                                let desired_sql =
+                                    crate::partition::canonical_physical_table_sql(&metadata_sql)?;
+                                if physical_sql != desired_sql {
+                                    return Err(LimboError::Corrupt(format!(
+                                        "time-range database '{}' belongs to a different logical database or range",
+                                        descriptor.path().display()
+                                    )));
+                                }
+                            }
+                            None if *fresh => create_statements
+                                .push(crate::partition::idempotent_schema_sql(&metadata_sql)?),
+                            None => {
+                                return Err(LimboError::Corrupt(format!(
+                                "time-range database '{}' has no native time-partition metadata",
+                                descriptor.path().display()
+                            )))
+                            }
+                        }
+                        let mut create_tables = HashSet::default();
+
+                        for (name, physical_table) in &physical_schema.tables {
+                            if crate::schema::is_system_table(name)
+                                || name == crate::partition::PARTITION_METADATA_TABLE
+                            {
+                                continue;
+                            }
+                            // Built-in pragma and dialect virtual tables are
+                            // registered in every connection but are not
+                            // persisted objects in the physical range database.
+                            let Some(physical_table) = physical_table.btree() else {
+                                continue;
+                            };
+                            let Some(desired) = desired_tables.get(name.as_str()) else {
+                                drop_table_statements.push(format!(
+                                    "DROP TABLE IF EXISTS {}",
+                                    crate::util::quote_identifier(name)
+                                ));
+                                continue;
+                            };
+                            let physical_sql = crate::partition::canonical_physical_table_sql(
+                                &physical_table.physical_partition_sql()?,
+                            )?;
+                            let desired_sql = crate::partition::canonical_physical_table_sql(
+                                &desired.physical_schema_sql,
+                            )?;
+                            if physical_sql != desired_sql {
+                                drop_table_statements.push(format!(
+                                    "DROP TABLE IF EXISTS {}",
+                                    crate::util::quote_identifier(name)
+                                ));
+                                create_tables.insert(name.clone());
+                            }
+                        }
+
+                        for table in &tables {
+                            if physical_schema.get_btree_table(&table.name).is_none() {
+                                create_tables.insert(table.name.clone());
+                            }
+                            if create_tables.contains(&table.name) {
+                                create_statements.push(crate::partition::idempotent_schema_sql(
+                                    &table.physical_schema_sql,
+                                )?);
+                                for index in &table.physical_indexes {
+                                    create_statements
+                                        .push(crate::partition::idempotent_schema_sql(&index.sql)?);
+                                }
+                                continue;
+                            }
+
+                            let mut physical_indexes = HashMap::default();
+                            for physical_index in physical_schema.get_indices(&table.name) {
+                                let Some(physical_sql) =
+                                    crate::partition::physical_index_sql(physical_index)
+                                else {
+                                    continue;
+                                };
+                                physical_indexes
+                                    .insert(physical_index.name.clone(), physical_sql.clone());
+                                let desired = table
+                                    .physical_indexes
+                                    .iter()
+                                    .find(|index| index.name == physical_index.name);
+                                if desired.is_none_or(|index| index.sql != physical_sql) {
+                                    drop_index_statements.push(format!(
+                                        "DROP INDEX IF EXISTS {}",
+                                        crate::util::quote_identifier(&physical_index.name)
+                                    ));
+                                }
+                            }
+                            for index in &table.physical_indexes {
+                                if physical_indexes
+                                    .get(&index.name)
+                                    .is_none_or(|sql| sql != &index.sql)
+                                {
+                                    create_statements
+                                        .push(crate::partition::idempotent_schema_sql(&index.sql)?);
+                                }
+                            }
+                        }
+                        drop(physical_schema);
+                    }
+                    drop_table_statements.extend(drop_index_statements);
+                    drop_table_statements.extend(create_statements);
+                    let statements = drop_table_statements;
+                    if !statements.is_empty() {
+                        self.ensure_partition_access(true)?;
+                    }
+                    let descriptor = descriptor.clone();
+                    let schema_generation = *schema_generation;
+                    *state = PartitionOpenState::MaterializeSchema {
+                        descriptor,
+                        schema_generation,
+                        connection: child,
+                        pager: pager.clone(),
+                        metadata_sql,
+                        statements,
+                        statement_index: 0,
+                        statement: None,
+                    };
+                }
+                PartitionOpenState::MaterializeSchema {
+                    descriptor,
+                    schema_generation,
+                    connection,
+                    pager,
+                    metadata_sql,
+                    statements,
+                    statement_index,
+                    statement,
+                } => {
+                    while *statement_index < statements.len() {
+                        if statement.is_none() {
+                            *statement =
+                                Some(Box::new(connection.prepare(&statements[*statement_index])?));
+                        }
+                        crate::return_if_io!(statement
+                            .as_mut()
+                            .expect("partition schema statement was initialized")
+                            .run_ignore_rows_nonblock());
+                        *statement = None;
+                        *statement_index += 1;
+                    }
+
+                    connection.maybe_update_schema();
+                    let physical_schema = connection.schema.read();
+                    let metadata = physical_schema
+                        .get_btree_table(crate::partition::PARTITION_METADATA_TABLE)
+                        .ok_or_else(|| {
+                            LimboError::Corrupt(format!(
+                                "time-range database '{}' has no native time-partition metadata",
+                                descriptor.path().display()
+                            ))
+                        })?;
+                    let physical_metadata_sql = crate::partition::canonical_physical_table_sql(
+                        &metadata.physical_partition_sql()?,
+                    )?;
+                    let desired_metadata_sql =
+                        crate::partition::canonical_physical_table_sql(metadata_sql)?;
+                    if physical_metadata_sql != desired_metadata_sql {
+                        return Err(LimboError::Corrupt(format!(
+                            "time-range database '{}' belongs to a different logical database or range",
+                            descriptor.path().display()
+                        )));
+                    }
+                    for table in self.db.partition_catalog.tables() {
+                        let Some(physical_table) = physical_schema.get_btree_table(&table.name)
+                        else {
+                            return Err(LimboError::Corrupt(format!(
+                                "time-range database '{}' is missing table '{}'",
+                                descriptor.path().display(),
+                                table.name
+                            )));
+                        };
+                        let physical_sql = crate::partition::canonical_physical_table_sql(
+                            &physical_table.physical_partition_sql()?,
+                        )?;
+                        let desired_sql = crate::partition::canonical_physical_table_sql(
+                            &table.physical_schema_sql,
+                        )?;
+                        if physical_sql != desired_sql {
+                            return Err(LimboError::Corrupt(format!(
+                                "time-range database '{}' has an incompatible definition for table '{}'",
+                                descriptor.path().display(),
+                                table.name
+                            )));
+                        }
+
+                        for index_name in &table.physical_index_names {
+                            if physical_schema.get_index(&table.name, index_name).is_none() {
+                                return Err(LimboError::Corrupt(format!(
+                                    "time-range database '{}' is missing index '{}' for table '{}'",
+                                    descriptor.path().display(),
+                                    index_name,
+                                    table.name
+                                )));
+                            }
+                        }
+                        for physical_index in physical_schema.get_indices(&table.name) {
+                            let Some(physical_sql) =
+                                crate::partition::physical_index_sql(physical_index)
+                            else {
+                                continue;
+                            };
+                            let desired = table
+                                .physical_indexes
+                                .iter()
+                                .find(|index| index.name == physical_index.name);
+                            if desired.is_none_or(|index| index.sql != physical_sql) {
+                                return Err(LimboError::Corrupt(format!(
+                                    "time-range database '{}' has an incompatible index '{}' for table '{}'",
+                                    descriptor.path().display(),
+                                    physical_index.name,
+                                    table.name
+                                )));
+                            }
+                        }
+                    }
+                    drop(physical_schema);
+
+                    let handle = Arc::new(PartitionHandle {
+                        descriptor: descriptor.clone(),
+                        connection: connection.clone(),
+                        pager: pager.clone(),
+                        schema_generation: *schema_generation,
+                    });
+                    descriptor.mark_materialized();
+                    let handle = self
+                        .partition_handles
+                        .write()
+                        .entry(descriptor.range())
+                        .and_modify(|current| {
+                            if current.schema_generation < *schema_generation
+                                || !Arc::ptr_eq(&current.descriptor, descriptor)
+                            {
+                                *current = handle.clone();
+                            }
+                        })
+                        .or_insert_with(|| handle.clone())
+                        .clone();
+                    *state = PartitionOpenState::Done;
+                    return Ok(IOResult::Done(handle));
+                }
+                PartitionOpenState::Done => {
+                    return Err(LimboError::InternalError(
+                        "partition open state reused after completion".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(feature = "fs"))]
+    pub(crate) fn ensure_partition_handle_nonblock(
+        self: &Arc<Self>,
+        _descriptor: Arc<crate::partition::PartitionDescriptor>,
+        _state: &mut crate::partition::PartitionOpenState,
+    ) -> Result<IOResult<Arc<crate::partition::PartitionHandle>>> {
+        Err(LimboError::InvalidArgument(
+            "native time partitioning requires filesystem support".to_string(),
+        ))
+    }
+
+    pub(crate) fn remember_partition_route(
+        &self,
+        table: &str,
+        rowid: i64,
+        range: crate::partition::PartitionRange,
+        timestamp_micros: i64,
+    ) {
+        self.partition_routes.lock().insert(
+            (crate::util::normalize_ident(table), rowid),
+            crate::partition::PartitionRoute {
+                range,
+                timestamp_micros: Some(timestamp_micros),
+            },
+        );
+    }
+
+    pub(crate) fn remember_partition_range(
+        &self,
+        table: &str,
+        rowid: i64,
+        range: crate::partition::PartitionRange,
+    ) {
+        self.partition_routes
+            .lock()
+            .entry((crate::util::normalize_ident(table), rowid))
+            .or_insert(crate::partition::PartitionRoute {
+                range,
+                timestamp_micros: None,
+            });
+    }
+
+    pub(crate) fn partition_descriptors_for_cursor(
+        &self,
+    ) -> Result<Vec<Arc<crate::partition::PartitionDescriptor>>> {
+        self.ensure_partition_access(matches!(
+            self.get_tx_state(),
+            TransactionState::Write { .. } | TransactionState::PendingUpgrade { .. }
+        ))?;
+        if self.auto_commit.load(Ordering::Acquire) {
+            return Ok(self.db.partition_catalog.active_descriptors());
+        }
+        if !self.partition_snapshot_active.swap(true, Ordering::AcqRel) {
+            let descriptors = self.db.partition_catalog.active_descriptors();
+            let mut pending = Vec::with_capacity(descriptors.len());
+            for descriptor in descriptors {
+                let range = descriptor.range();
+                let Some(lease) = descriptor.acquire() else {
+                    self.partition_snapshot_active
+                        .store(false, Ordering::Release);
+                    return Err(LimboError::Busy);
+                };
+                pending.push((range, descriptor, lease));
+            }
+            let mut snapshot = self.partition_snapshot_descriptors.lock();
+            let mut leases = self.partition_transaction_leases.lock();
+            for (range, descriptor, lease) in pending {
+                snapshot.insert(range, descriptor);
+                leases.insert(range, lease);
+            }
+        }
+        let mut descriptors: Vec<_> = self
+            .partition_snapshot_descriptors
+            .lock()
+            .values()
+            .cloned()
+            .collect();
+        descriptors.sort_by_key(|descriptor| descriptor.range());
+        Ok(descriptors)
+    }
+
+    pub(crate) fn ensure_partition_access(&self, write: bool) -> Result<()> {
+        let mut current = self.partition_access_guard.lock();
+        if let Some(guard) = current.as_mut() {
+            if !write || guard.is_write() || guard.try_upgrade() {
+                return Ok(());
+            }
+            return Err(LimboError::Busy);
+        }
+        let guard = self
+            .db
+            .partition_access
+            .try_acquire(write)
+            .ok_or(LimboError::Busy)?;
+        *current = Some(guard);
+        Ok(())
+    }
+
+    pub(crate) fn acquire_partition_lease(
+        &self,
+        descriptor: &Arc<crate::partition::PartitionDescriptor>,
+    ) -> Result<crate::partition::PartitionLease> {
+        let range = descriptor.range();
+        if !self.auto_commit.load(Ordering::Acquire) {
+            let mut snapshot = self.partition_snapshot_descriptors.lock();
+            let mut leases = self.partition_transaction_leases.lock();
+            if leases
+                .get(&range)
+                .is_some_and(|lease| Arc::ptr_eq(lease.descriptor(), descriptor))
+            {
+                return Ok(descriptor.acquire_from_pinned_transaction());
+            }
+            if let std::collections::hash_map::Entry::Vacant(entry) = leases.entry(range) {
+                let lease = descriptor.acquire().ok_or(LimboError::Busy)?;
+                entry.insert(lease);
+                snapshot.insert(range, descriptor.clone());
+                self.partition_snapshot_active
+                    .store(true, Ordering::Release);
+            }
+        }
+        descriptor.acquire().ok_or(LimboError::Busy)
+    }
+
+    pub(crate) fn partition_route(
+        &self,
+        table: &str,
+        rowid: i64,
+    ) -> Option<crate::partition::PartitionRoute> {
+        self.partition_routes
+            .lock()
+            .get(&(crate::util::normalize_ident(table), rowid))
+            .copied()
+    }
+
+    #[cfg(feature = "fs")]
+    pub fn delete_time_partition(
+        &self,
+        timestamp_micros: i64,
+    ) -> Result<crate::partition::PartitionRange> {
+        self.db.delete_time_partition(timestamp_micros)
+    }
+
+    #[cfg(not(feature = "fs"))]
+    pub fn delete_time_partition(
+        &self,
+        _timestamp_micros: i64,
+    ) -> Result<crate::partition::PartitionRange> {
+        Err(LimboError::InvalidArgument(
+            "time partition deletion requires filesystem support".to_string(),
+        ))
+    }
+
+    #[cfg(feature = "fs")]
+    pub fn delete_time_partition_range(
+        &self,
+        range: crate::partition::PartitionRange,
+    ) -> Result<crate::partition::PartitionRange> {
+        self.db.delete_time_partition_range(range)
+    }
+
+    #[cfg(not(feature = "fs"))]
+    pub fn delete_time_partition_range(
+        &self,
+        _range: crate::partition::PartitionRange,
+    ) -> Result<crate::partition::PartitionRange> {
+        Err(LimboError::InvalidArgument(
+            "time partition deletion requires filesystem support".to_string(),
+        ))
+    }
+
+    pub fn time_partitions(&self) -> Result<Vec<crate::partition::PartitionRange>> {
+        self.db.time_partitions()
+    }
+
+    pub fn time_partition_interval_micros(&self) -> i64 {
+        self.db.time_partition_interval_micros()
+    }
+
+    pub fn set_time_partition_interval_micros(&self, interval_micros: i64) -> Result<()> {
+        self.db.set_time_partition_interval_micros(interval_micros)
+    }
+
+    pub(crate) fn with_partition_pagers<R>(&self, f: impl FnOnce(&[Arc<Pager>]) -> R) -> R {
+        let pagers: Vec<Arc<Pager>> = self
+            .partition_handles
+            .read()
+            .values()
+            .map(|handle| handle.pager.clone())
+            .collect();
+        f(&pagers)
+    }
+
+    pub(crate) fn partition_write_pagers(&self) -> Vec<crate::partition::commit::GroupCommitPager> {
+        let mut pagers: Vec<_> = self
+            .partition_handles
+            .read()
+            .values()
+            .filter(|handle| handle.pager.holds_write_lock())
+            .map(|handle| crate::partition::commit::GroupCommitPager {
+                wal_path: handle.connection.db.wal_path().to_string(),
+                pager: handle.pager.clone(),
+            })
+            .collect();
+        pagers.sort_by(|left, right| left.wal_path.cmp(&right.wal_path));
+        pagers
+    }
+
+    pub(crate) fn clear_partition_transaction_state(&self) {
+        self.partition_routes.lock().clear();
+        self.partition_snapshot_descriptors.lock().clear();
+        self.partition_transaction_leases.lock().clear();
+        self.partition_snapshot_active
+            .store(false, Ordering::Release);
+        self.partition_access_guard.lock().take();
+    }
+
+    pub(crate) fn open_named_savepoints_on_partition_pager(
+        &self,
+        pager: &Arc<Pager>,
+    ) -> Result<IOResult<()>> {
+        self.with_named_savepoints(|frames| {
+            let existing = pager.named_savepoint_names();
+            if existing.len() > frames.len()
+                || existing
+                    .iter()
+                    .zip(frames.iter())
+                    .any(|(physical, logical)| physical != &logical.name)
+            {
+                return Err(LimboError::InternalError(
+                    "time-partition pager savepoints do not match the logical connection"
+                        .to_string(),
+                ));
+            }
+            if existing.len() == frames.len() {
+                return Ok(IOResult::Done(()));
+            }
+            pager.open_subjournal()?;
+            let db_size = match pager.with_header(|header| header.database_size.get()) {
+                Ok(IOResult::Done(db_size)) => db_size,
+                Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),
+                Err(LimboError::Page1NotAlloc) => 0,
+                Err(error) => return Err(error),
+            };
+            for frame in &frames[existing.len()..] {
+                pager.open_named_savepoint(
+                    frame.name.clone(),
+                    db_size,
+                    frame.starts_transaction,
+                    frame.deferred_fk_violations,
+                )?;
+            }
+            Ok(IOResult::Done(()))
+        })
+    }
+
+    pub(crate) fn begin_partition_statement_savepoints(&self) -> Result<IOResult<()>> {
+        self.partition_statement_savepoint_active
+            .store(true, Ordering::Release);
+        let pagers: Vec<Arc<Pager>> = self
+            .partition_handles
+            .read()
+            .values()
+            .map(|handle| handle.pager.clone())
+            .collect();
+        for pager in pagers {
+            if pager.holds_write_lock() {
+                crate::return_if_io!(self.enroll_partition_statement_pager(&pager));
+            }
+        }
+        Ok(IOResult::Done(()))
+    }
+
+    pub(crate) fn enroll_partition_statement_pager(
+        &self,
+        pager: &Arc<Pager>,
+    ) -> Result<IOResult<()>> {
+        if !self
+            .partition_statement_savepoint_active
+            .load(Ordering::Acquire)
+        {
+            return Ok(IOResult::Done(()));
+        }
+        if self
+            .partition_statement_savepoint_pagers
+            .lock()
+            .iter()
+            .any(|existing| Arc::ptr_eq(existing, pager))
+        {
+            return Ok(IOResult::Done(()));
+        }
+        pager.open_subjournal()?;
+        pager.try_use_subjournal()?;
+        let db_size = match pager.with_header(|header| header.database_size.get()) {
+            Ok(IOResult::Done(db_size)) => db_size,
+            Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),
+            Err(LimboError::Page1NotAlloc) => 0,
+            Err(error) => return Err(error),
+        };
+        if let Err(error) = pager.open_savepoint(db_size) {
+            pager.stop_use_subjournal();
+            return Err(error);
+        }
+        self.partition_statement_savepoint_pagers
+            .lock()
+            .push(pager.clone());
+        Ok(IOResult::Done(()))
+    }
+
+    pub(crate) fn end_partition_statement_savepoints(&self, rollback: bool) -> Result<()> {
+        self.partition_statement_savepoint_active
+            .store(false, Ordering::Release);
+        let pagers = std::mem::take(&mut *self.partition_statement_savepoint_pagers.lock());
+        let mut first_error = None;
+        for pager in pagers {
+            let result = if rollback {
+                pager.rollback_to_newest_savepoint().map(|_| ())
+            } else {
+                pager.release_savepoint()
+            };
+            if let Err(error) = result {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+            pager.stop_use_subjournal();
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     /// Attach a database file with the given alias name
     #[cfg(not(feature = "fs"))]
     pub(crate) fn attach_database(
@@ -3451,6 +4398,18 @@ impl Connection {
                     if self.pager.load().has_external_page_codec() {
                         return Err(LimboError::InvalidArgument(
                             "ATTACH is unsupported for connections using an external page codec"
+                                .to_string(),
+                        ));
+                    }
+
+                    let attach_options = OpenOptions::parse(path)?;
+                    if self
+                        .db
+                        .partition_catalog
+                        .manages_path(std::path::Path::new(&attach_options.path))?
+                    {
+                        return Err(LimboError::InvalidArgument(
+                            "cannot ATTACH a database inside the native time-partition directory"
                                 .to_string(),
                         ));
                     }
@@ -4626,6 +5585,12 @@ impl Connection {
     }
 
     fn ensure_can_change_encryption_settings(&self) -> Result<()> {
+        if self.db.partition_catalog.has_partitioned_tables() {
+            return Err(LimboError::InvalidArgument(
+                "cannot enable encryption while the main database contains time-partitioned tables"
+                    .to_string(),
+            ));
+        }
         let pager = self.pager.load();
         if pager.is_encryption_ctx_set() {
             return Err(LimboError::InvalidArgument(
@@ -4908,6 +5873,14 @@ impl Connection {
                 pagers[i].1.rollback_attached();
             }
         });
+        self.with_partition_pagers(|pagers| {
+            for pager in pagers {
+                if pager.holds_read_lock() {
+                    pager.rollback_attached();
+                }
+            }
+        });
+        self.clear_partition_transaction_state();
     }
 
     pub(crate) fn with_named_savepoints<F, T>(&self, f: F) -> T

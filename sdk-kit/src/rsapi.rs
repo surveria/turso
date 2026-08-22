@@ -1080,6 +1080,28 @@ impl TursoDatabase {
         Ok(TursoConnection::new(&self.config, connection))
     }
 
+    /// Configure the physical interval used by newly created time-partition
+    /// files. Existing ranges are left untouched.
+    pub fn set_time_partition_interval_micros(
+        &self,
+        interval_micros: i64,
+    ) -> Result<(), TursoError> {
+        let inner_db = self.db.lock().unwrap();
+        let db = inner_db
+            .as_ref()
+            .ok_or_else(|| TursoError::Misuse("database must be opened first".to_string()))?;
+        db.set_time_partition_interval_micros(interval_micros)
+            .map_err(TursoError::from)
+    }
+
+    pub fn time_partition_interval_micros(&self) -> Result<i64, TursoError> {
+        let inner_db = self.db.lock().unwrap();
+        let db = inner_db
+            .as_ref()
+            .ok_or_else(|| TursoError::Misuse("database must be opened first".to_string()))?;
+        Ok(db.time_partition_interval_micros())
+    }
+
     /// helper method to get C raw container with TursoDatabase instance
     /// this method is used in the capi wrappers
     pub fn to_capi(self: Arc<Self>) -> *mut capi::c::turso_database_t {
@@ -1184,6 +1206,41 @@ impl TursoConnection {
     }
     pub fn last_insert_rowid(&self) -> i64 {
         self.connection.last_insert_rowid()
+    }
+
+    pub fn set_time_partition_interval_micros(
+        &self,
+        interval_micros: i64,
+    ) -> Result<(), TursoError> {
+        self.connection
+            .set_time_partition_interval_micros(interval_micros)
+            .map_err(TursoError::from)
+    }
+
+    pub fn time_partition_interval_micros(&self) -> i64 {
+        self.connection.time_partition_interval_micros()
+    }
+
+    pub fn time_partitions(&self) -> Result<Vec<turso_core::PartitionRange>, TursoError> {
+        self.connection.time_partitions().map_err(TursoError::from)
+    }
+
+    pub fn delete_time_partition(
+        &self,
+        timestamp_micros: i64,
+    ) -> Result<turso_core::PartitionRange, TursoError> {
+        self.connection
+            .delete_time_partition(timestamp_micros)
+            .map_err(TursoError::from)
+    }
+
+    pub fn delete_time_partition_range(
+        &self,
+        range: turso_core::PartitionRange,
+    ) -> Result<turso_core::PartitionRange, TursoError> {
+        self.connection
+            .delete_time_partition_range(range)
+            .map_err(TursoError::from)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1313,6 +1370,7 @@ impl TursoConnection {
             handle,
             stmt_id,
             stmts: self.stmts.clone(),
+            pending_sleep_duration: Mutex::new(None),
         }))
     }
 
@@ -1341,6 +1399,7 @@ impl TursoConnection {
                     handle,
                     stmt_id,
                     stmts: self.stmts.clone(),
+                    pending_sleep_duration: Mutex::new(None),
                 }));
             }
         }
@@ -1371,6 +1430,7 @@ impl TursoConnection {
             handle,
             stmt_id,
             stmts: self.stmts.clone(),
+            pending_sleep_duration: Mutex::new(None),
         }))
     }
 
@@ -1400,6 +1460,7 @@ impl TursoConnection {
                         handle,
                         stmt_id,
                         stmts: self.stmts.clone(),
+                        pending_sleep_duration: Mutex::new(None),
                     }),
                     position,
                 )))
@@ -1494,7 +1555,7 @@ fn step_inner(
     stmt: &mut Statement,
     async_io: bool,
     waker: Option<&Waker>,
-) -> Result<TursoStatusCode, TursoError> {
+) -> Result<(TursoStatusCode, Option<Duration>), TursoError> {
     loop {
         let result = if let Some(waker) = waker {
             stmt.step_with_waker(waker)
@@ -1502,15 +1563,23 @@ fn step_inner(
             stmt.step()
         };
         return match result? {
-            StepResult::Done => Ok(TursoStatusCode::Done),
-            StepResult::Row => Ok(TursoStatusCode::Row),
+            StepResult::Done => Ok((TursoStatusCode::Done, None)),
+            StepResult::Row => Ok((TursoStatusCode::Row, None)),
             StepResult::Busy => Err(TursoError::Busy("database is locked".to_string())),
             StepResult::Interrupt => Err(TursoError::Interrupt("interrupted".to_string())),
-            StepResult::IO | StepResult::Yield | StepResult::Sleep { .. } => {
+            StepResult::IO | StepResult::Yield => {
                 if async_io {
-                    Ok(TursoStatusCode::Io)
+                    Ok((TursoStatusCode::Io, None))
                 } else {
                     stmt._io().step()?;
+                    continue;
+                }
+            }
+            StepResult::Sleep { duration } => {
+                if async_io {
+                    Ok((TursoStatusCode::Io, Some(duration)))
+                } else {
+                    stmt._io().sleep(duration);
                     continue;
                 }
             }
@@ -1525,6 +1594,7 @@ pub struct TursoStatement {
     pub(crate) handle: StatementHandle,
     stmt_id: usize,
     stmts: StmtRegistry,
+    pending_sleep_duration: Mutex<Option<Duration>>,
 }
 
 impl Drop for TursoStatement {
@@ -1628,12 +1698,18 @@ impl TursoStatement {
         }
         let guard = self.concurrent_guard.clone();
         let _guard = guard.try_use()?;
-        let mut handle = self.handle.lock().unwrap();
-        let stmt = handle
-            .as_mut()
-            .ok_or_else(|| TursoError::Misuse(FINALIZED_ERR.to_string()))?;
-        step_inner(stmt, self.async_io, waker)
-            .map_err(|error| map_sync_transient_error(self.sync_busy.as_ref(), error))
+        *self.pending_sleep_duration.lock().unwrap() = None;
+        let result = {
+            let mut handle = self.handle.lock().unwrap();
+            let stmt = handle
+                .as_mut()
+                .ok_or_else(|| TursoError::Misuse(FINALIZED_ERR.to_string()))?;
+            step_inner(stmt, self.async_io, waker)
+                .map_err(|error| map_sync_transient_error(self.sync_busy.as_ref(), error))
+        };
+        let (status, sleep_duration) = result?;
+        *self.pending_sleep_duration.lock().unwrap() = sleep_duration;
+        Ok(status)
     }
 
     /// execute statement to completion
@@ -1645,22 +1721,25 @@ impl TursoStatement {
         }
         let guard = self.concurrent_guard.clone();
         let _guard = guard.try_use()?;
+        *self.pending_sleep_duration.lock().unwrap() = None;
         let mut handle = self.handle.lock().unwrap();
         let stmt = handle
             .as_mut()
             .ok_or_else(|| TursoError::Misuse(FINALIZED_ERR.to_string()))?;
 
         loop {
-            let status = step_inner(stmt, self.async_io, waker)
+            let (status, sleep_duration) = step_inner(stmt, self.async_io, waker)
                 .map_err(|error| map_sync_transient_error(self.sync_busy.as_ref(), error))?;
             if status == TursoStatusCode::Row {
                 continue;
             } else if status == TursoStatusCode::Io {
+                *self.pending_sleep_duration.lock().unwrap() = sleep_duration;
                 return Ok(TursoExecutionResult {
                     status,
                     rows_changed: 0,
                 });
             } else if status == TursoStatusCode::Done {
+                *self.pending_sleep_duration.lock().unwrap() = None;
                 return Ok(TursoExecutionResult {
                     status: TursoStatusCode::Done,
                     rows_changed: stmt.n_change() as u64,
@@ -1677,8 +1756,21 @@ impl TursoStatement {
         let stmt = handle
             .as_ref()
             .ok_or_else(|| TursoError::Misuse(FINALIZED_ERR.to_string()))?;
-        stmt._io().step()?;
+        if let Some(duration) = self.pending_sleep_duration.lock().unwrap().take() {
+            stmt._io().sleep(duration);
+        } else {
+            stmt._io().step()?;
+        }
         Ok(())
+    }
+
+    /// Returns and clears the delay requested by the last async step.
+    ///
+    /// Async bindings should wait with their executor's timer instead of calling
+    /// [`Self::run_io`], which waits synchronously for compatibility with C-style
+    /// callers that drive the statement by hand.
+    pub fn take_sleep_duration(&self) -> Option<Duration> {
+        self.pending_sleep_duration.lock().unwrap().take()
     }
     /// get row value as an owned Value
     #[inline]
@@ -1755,21 +1847,25 @@ impl TursoStatement {
     pub fn finalize(&mut self, waker: Option<&Waker>) -> Result<TursoStatusCode, TursoError> {
         let guard = self.concurrent_guard.clone();
         let _guard = guard.try_use()?;
+        *self.pending_sleep_duration.lock().unwrap() = None;
         let mut handle = self.handle.lock().unwrap();
         if let Some(stmt) = handle.as_mut() {
             while stmt.execution_state().is_running() {
-                let status = step_inner(stmt, self.async_io, waker)?;
+                let (status, sleep_duration) = step_inner(stmt, self.async_io, waker)?;
                 if status == TursoStatusCode::Io {
+                    *self.pending_sleep_duration.lock().unwrap() = sleep_duration;
                     return Ok(status);
                 }
             }
         }
         // Drop the inner statement to release the Arc chain
         *handle = None;
+        *self.pending_sleep_duration.lock().unwrap() = None;
         Ok(TursoStatusCode::Done)
     }
     /// reset internal statement state and bindings
     pub fn reset(&mut self) -> Result<(), TursoError> {
+        *self.pending_sleep_duration.lock().unwrap() = None;
         let mut handle = self.handle.lock().unwrap();
         let stmt = handle
             .as_mut()

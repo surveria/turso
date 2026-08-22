@@ -99,6 +99,7 @@ use std::{
 };
 use turso_macros::{match_ignore_ascii_case, turso_debug_assert};
 
+use crate::partition::PartitionedCursor;
 use crate::pseudo::PseudoCursor;
 
 use crate::storage::btree::{BTreeCursor, BTreeKey};
@@ -598,6 +599,18 @@ pub fn op_checkpoint(
         set_not_in_wal_result(state, *dest);
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
+    }
+    if *database == crate::MAIN_DB_ID
+        && program
+            .connection
+            .db
+            .partition_catalog
+            .has_partitioned_tables()
+    {
+        return Err(LimboError::InvalidArgument(
+            "explicit WAL checkpoint is not yet supported while the main database contains time-partitioned tables; partition WALs are checkpointed automatically"
+                .to_string(),
+        ));
     }
 
     let pager = program.get_pager_from_database_index(database)?;
@@ -1294,6 +1307,26 @@ pub fn op_open_read(
                 .replace(Cursor::new_materialized_view(mv_cursor));
         }
         CursorType::BTreeTable(table) => {
+            if table.partition_spec.is_some() {
+                if *db != MAIN_DB_ID {
+                    return Err(LimboError::InvalidArgument(
+                        "time-partitioned tables are currently supported only in the main database"
+                            .to_string(),
+                    ));
+                }
+                let cursor = Box::new(PartitionedCursor::new_table(
+                    program.connection.clone(),
+                    pager,
+                    table.clone(),
+                    false,
+                )?);
+                cursors
+                    .get_mut(*cursor_id)
+                    .expect("cursor_id should be valid")
+                    .replace(Cursor::new_btree(cursor));
+                state.pc += 1;
+                return Ok(InsnFunctionStepResult::Step);
+            }
             // Regular table
             if !table.has_rowid && program.connection.get_mv_tx_id_for_db(*db).is_some() {
                 return Err(LimboError::ParseError(
@@ -1321,6 +1354,37 @@ pub fn op_open_read(
                 .replace(Cursor::new_btree(cursor));
         }
         CursorType::BTreeIndex(index) => {
+            let partitioned_table = if *db == MAIN_DB_ID {
+                program
+                    .connection
+                    .schema
+                    .read()
+                    .get_btree_table(&index.table_name)
+                    .filter(|table| table.partition_spec.is_some())
+            } else {
+                None
+            };
+            if let Some(table) = partitioned_table.filter(|_| {
+                program
+                    .connection
+                    .db
+                    .partition_catalog
+                    .has_index(&index.table_name, &index.name)
+            }) {
+                let cursor = Box::new(PartitionedCursor::new_index(
+                    program.connection.clone(),
+                    pager,
+                    table,
+                    index.clone(),
+                    false,
+                )?);
+                cursors
+                    .get_mut(*cursor_id)
+                    .expect("cursor_id should be valid")
+                    .replace(Cursor::new_btree(cursor));
+                state.pc += 1;
+                return Ok(InsnFunctionStepResult::Step);
+            }
             let btree_cursor = Box::new(BTreeCursor::new_index(
                 pager,
                 maybe_transform_root_page_to_positive(mv_store.as_ref(), *root_page),
@@ -3898,9 +3962,24 @@ fn open_connection_named_savepoints_for_db(
 }
 
 fn load_active_non_main_wal_headers_for_named_savepoint(conn: &Connection) -> Result<IOResult<()>> {
-    conn.with_all_attached_pagers_with_index(|pagers| {
+    match conn.with_all_attached_pagers_with_index(|pagers| -> Result<IOResult<()>> {
         for (db_id, pager) in pagers {
             if conn.mv_store_for_db(*db_id).is_some() || !pager.holds_read_lock() {
+                continue;
+            }
+            match pager_db_size_for_named_savepoint(pager)? {
+                IOResult::Done(_) => {}
+                IOResult::IO(io) => return Ok(IOResult::IO(io)),
+            }
+        }
+        Ok(IOResult::Done(()))
+    })? {
+        IOResult::Done(()) => {}
+        IOResult::IO(io) => return Ok(IOResult::IO(io)),
+    }
+    conn.with_partition_pagers(|pagers| -> Result<IOResult<()>> {
+        for pager in pagers {
+            if !pager.holds_read_lock() {
                 continue;
             }
             match pager_db_size_for_named_savepoint(pager)? {
@@ -3912,6 +3991,7 @@ fn load_active_non_main_wal_headers_for_named_savepoint(conn: &Connection) -> Re
     })
 }
 
+#[derive(Clone, Copy)]
 enum SavepointMirror<'a> {
     Begin(&'a crate::connection::NamedSavepointFrame),
     Release(&'a str),
@@ -3972,6 +4052,36 @@ fn mirror_named_savepoint_to_active_non_main_databases(
                                 "open_named_savepoint on non-main pager returned IO \
                                  (page 1 not cached) — this path is not yet \
                                  IO-reentrant"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                }
+                SavepointMirror::Release(name) => {
+                    let _ = pager.release_named_savepoint(name)?;
+                }
+                SavepointMirror::Rollback(name) => {
+                    let _ = pager.rollback_to_named_savepoint(name)?;
+                }
+            }
+        }
+        Ok(())
+    })?;
+    conn.with_partition_pagers(|pagers| {
+        for pager in pagers {
+            if !pager.holds_read_lock() {
+                continue;
+            }
+            match op {
+                SavepointMirror::Begin(frame) => {
+                    match open_named_savepoint_frames_on_wal_pager(
+                        pager,
+                        std::slice::from_ref(frame),
+                    )? {
+                        IOResult::Done(()) => {}
+                        IOResult::IO(_) => {
+                            return Err(LimboError::InternalError(
+                                "open_named_savepoint on a time-partition pager returned IO after its header preflight"
                                     .to_string(),
                             ));
                         }
@@ -4764,6 +4874,12 @@ pub fn op_auto_commit(
         conn.with_all_attached_pagers_with_index(|pagers| -> Result<()> {
             for (_, attached_pager) in pagers {
                 attached_pager.clear_savepoints()?;
+            }
+            Ok(())
+        })?;
+        conn.with_partition_pagers(|pagers| -> Result<()> {
+            for partition_pager in pagers {
+                partition_pager.clear_savepoints()?;
             }
             Ok(())
         })?;
@@ -10691,6 +10807,7 @@ pub fn op_function(
                                     mut columns,
                                     mut constraints,
                                     options,
+                                    partition,
                                 } = body
                                 else {
                                     return Err(LimboError::InternalError(
@@ -10772,6 +10889,7 @@ pub fn op_function(
                                             columns,
                                             constraints,
                                             options,
+                                            partition,
                                         },
                                     };
                                     Some(
@@ -10793,6 +10911,7 @@ pub fn op_function(
                                             columns,
                                             constraints,
                                             options,
+                                            partition,
                                         },
                                     };
                                     Some(
@@ -10993,6 +11112,7 @@ pub fn op_function(
                                     mut columns,
                                     mut constraints,
                                     options,
+                                    partition,
                                 } = body
                                 else {
                                     return Err(LimboError::InternalError(
@@ -11163,6 +11283,7 @@ pub fn op_function(
                                         columns,
                                         constraints,
                                         options,
+                                        partition,
                                     },
                                     temporary,
                                     if_not_exists,
@@ -12113,6 +12234,7 @@ pub fn op_idx_insert(
             flags,
             unpacked_start,
             unpacked_count,
+            partition_key_reg,
             ..
         },
         *insn
@@ -12143,6 +12265,62 @@ pub fn op_idx_insert(
             )));
         }
     };
+
+    if let Some(partition_key_reg) = partition_key_reg {
+        let timestamp = match state.registers[partition_key_reg].get_value() {
+            Value::Numeric(Numeric::Integer(timestamp)) => *timestamp,
+            value => {
+                return Err(LimboError::Constraint(format!(
+                    "time partition key must be an INTEGER microsecond timestamp, got {value}"
+                )))
+            }
+        };
+        let (_, cursor_type) = program
+            .cursor_ref
+            .get(cursor_id)
+            .expect("cursor_id should exist in cursor_ref");
+        let CursorType::BTreeIndex(index) = cursor_type else {
+            return Err(LimboError::InternalError(
+                "time partition route was attached to a non-B-tree index".to_string(),
+            ));
+        };
+        let rowid = match record_to_insert.last_value().transpose()? {
+            Some(ValueRef::Numeric(Numeric::Integer(rowid))) => rowid,
+            _ => {
+                return Err(LimboError::InternalError(
+                    "partitioned index key has no integer rowid".to_string(),
+                ))
+            }
+        };
+        let catalog = &program.connection.db.partition_catalog;
+        let existing_route = program
+            .connection
+            .partition_route(&index.table_name, rowid)
+            .filter(|route| route.timestamp_micros == Some(timestamp));
+        let descriptor = if let Some(route) = existing_route {
+            catalog.descriptor_for_range(route.range).ok_or_else(|| {
+                LimboError::InternalError(format!(
+                    "time partition route [{}, {}) is absent from the partition catalog",
+                    route.range.start, route.range.end
+                ))
+            })?
+        } else {
+            let range = catalog.range_for_timestamp(timestamp)?;
+            // A deletion request may have retired the range after this
+            // statement pinned its cursor snapshot. Keep using that
+            // descriptor so the old statement can finish.
+            match catalog.descriptor_for_range(range) {
+                Some(descriptor) => descriptor,
+                None => catalog.resolve(timestamp)?,
+            }
+        };
+        program.connection.remember_partition_route(
+            &index.table_name,
+            rowid,
+            descriptor.range(),
+            timestamp,
+        );
+    }
 
     match *state.active_op_state.idx_insert() {
         OpIdxInsertState::MaybeSeek => {
@@ -12851,6 +13029,37 @@ pub fn op_open_write(
             }
         };
         if let Some(index) = maybe_index {
+            let partitioned_table = if *db == MAIN_DB_ID {
+                program
+                    .connection
+                    .schema
+                    .read()
+                    .get_btree_table(&index.table_name)
+                    .filter(|table| table.partition_spec.is_some())
+            } else {
+                None
+            };
+            if let Some(table) = partitioned_table.filter(|_| {
+                program
+                    .connection
+                    .db
+                    .partition_catalog
+                    .has_index(&index.table_name, &index.name)
+            }) {
+                let cursor = Box::new(PartitionedCursor::new_index(
+                    program.connection.clone(),
+                    pager,
+                    table,
+                    index.clone(),
+                    true,
+                )?);
+                cursors
+                    .get_mut(*cursor_id)
+                    .expect("cursor_id should be valid")
+                    .replace(Cursor::new_btree(cursor));
+                state.pc += 1;
+                return Ok(InsnFunctionStepResult::Step);
+            }
             let num_columns = index.columns.len();
             let btree_cursor = btree_cursor_with_yield_context(
                 Box::new(BTreeCursor::new_index(
@@ -12873,6 +13082,28 @@ pub fn op_open_write(
                 .expect("cursor_id should be valid")
                 .replace(Cursor::new_btree(cursor));
         } else {
+            if let CursorType::BTreeTable(table) = cursor_type {
+                if table.partition_spec.is_some() {
+                    if *db != MAIN_DB_ID {
+                        return Err(LimboError::InvalidArgument(
+                            "time-partitioned tables are currently supported only in the main database"
+                                .to_string(),
+                        ));
+                    }
+                    let cursor = Box::new(PartitionedCursor::new_table(
+                        program.connection.clone(),
+                        pager,
+                        table.clone(),
+                        true,
+                    )?);
+                    cursors
+                        .get_mut(*cursor_id)
+                        .expect("cursor_id should be valid")
+                        .replace(Cursor::new_btree(cursor));
+                    state.pc += 1;
+                    return Ok(InsnFunctionStepResult::Step);
+                }
+            }
             if matches!(cursor_type, CursorType::BTreeTable(table_rc) if !table_rc.has_rowid)
                 && program.connection.get_mv_tx_id_for_db(*db).is_some()
             {
@@ -17866,6 +18097,18 @@ fn op_journal_mode_inner(
                     state.registers[*dest].set_text(Text::new(ret))?;
                     state.pc += 1;
                     return Ok(InsnFunctionStepResult::Step);
+                }
+
+                if program
+                    .connection
+                    .db
+                    .partition_catalog
+                    .has_partitioned_tables()
+                {
+                    return Err(LimboError::InvalidArgument(
+                        "cannot change journal_mode while the main database contains time-partitioned tables"
+                            .to_string(),
+                    ));
                 }
 
                 // Check if database is readonly - cannot change journal mode on readonly databases

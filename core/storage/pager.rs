@@ -1023,6 +1023,19 @@ enum CommitState {
     /// After this state, the write transaction is durable.
     /// If autocheckpoint is enabled and the autocheckpoint threshold is reached, checkpoint will be attempted.
     WalCommitDone,
+    /// Every WAL frame is durable, but the final frame intentionally has no
+    /// commit marker yet. A logical multi-file transaction may now persist its
+    /// commit manifest before making any participant visible.
+    GroupPrepared,
+    /// The committed form of the final WAL frame is being written after the
+    /// logical transaction's manifest became durable.
+    GroupPatchWrite,
+    /// The committed final frame was written and is being synced before it is
+    /// published to this pager's WAL index.
+    GroupPatchSync,
+    /// This pager has durably installed and published its part of a logical
+    /// multi-file transaction. Locks remain held until the manifest is cleared.
+    GroupCommitted,
     /// Checkpoint the WAL to the database file (if needed).
     /// This is decoupled from commit - checkpoint failure does not affect commit durability.
     AutoCheckpoint,
@@ -1112,6 +1125,29 @@ struct CommitInfo {
     page_sources: Vec<PageSource>,
     page_source_cursor: usize,
     prepared_frames: Vec<PreparedFrames>,
+    /// Uncommitted form of the last batch in a logical multi-file commit. All
+    /// earlier batches are already uncommitted because only the transaction's
+    /// final WAL frame carries SQLite's commit marker.
+    group_staged_final: Option<PreparedFrames>,
+    group_commit: bool,
+}
+
+/// The single WAL frame that turns one prepared participant into a committed
+/// participant. The logical commit manifest stores this exact byte sequence so
+/// recovery can finish every participant idempotently after a crash.
+#[derive(Clone)]
+pub(crate) struct WalGroupCommitPatch {
+    pub offset: u64,
+    pub frame: Arc<Buffer>,
+}
+
+impl std::fmt::Debug for WalGroupCommitPatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WalGroupCommitPatch")
+            .field("offset", &self.offset)
+            .field("frame_len", &self.frame.len())
+            .finish()
+    }
 }
 
 /// Represents a dirty page that will be committed to the log.
@@ -1130,6 +1166,8 @@ impl CommitInfo {
         self.collected_pages.clear();
         self.page_sources.clear();
         self.prepared_frames.clear();
+        self.group_staged_final = None;
+        self.group_commit = false;
         self.page_source_cursor = 0;
     }
 
@@ -1667,6 +1705,8 @@ impl Pager {
                 state: CommitState::PrepareWal,
                 collected_pages: Vec::new(),
                 prepared_frames: Vec::new(),
+                group_staged_final: None,
+                group_commit: false,
                 page_sources: Vec::new(),
                 page_source_cursor: 0,
             }),
@@ -2040,6 +2080,17 @@ impl Pager {
             db_size,
             deferred_fk_violations,
         )
+    }
+
+    pub(crate) fn named_savepoint_names(&self) -> Vec<String> {
+        self.savepoints
+            .read()
+            .iter()
+            .filter_map(|savepoint| match &savepoint.kind {
+                SavepointKind::Named { name, .. } => Some(name.clone()),
+                SavepointKind::Statement => None,
+            })
+            .collect()
     }
 
     /// Releases the newest matching named savepoint and all nested savepoints opened after it.
@@ -4099,6 +4150,11 @@ impl Pager {
             let mut commit_info = self.commit_info.write();
             if commit_info.state == CommitState::PrepareWal {
                 commit_info.reset();
+            } else if commit_info.group_commit {
+                return Err(LimboError::InternalError(
+                    "ordinary WAL commit attempted while a logical group commit is active"
+                        .to_string(),
+                ));
             }
         }
 
@@ -4112,6 +4168,201 @@ impl Pager {
             self.commit_info.write().reset();
         }
         result
+    }
+
+    /// Prepare this pager for a logical commit spanning several database files.
+    ///
+    /// All transaction frames are written and synced, but the final frame has
+    /// `db_size=0`, so SQLite recovery still treats the transaction as an
+    /// uncommitted WAL tail. The returned patch is the committed form of that
+    /// final frame. It may only be installed after the shared commit manifest
+    /// is durable.
+    pub(crate) fn prepare_wal_group_commit(&self) -> Result<IOResult<Option<WalGroupCommitPatch>>> {
+        {
+            let mut commit_info = self.commit_info.write();
+            if commit_info.state == CommitState::PrepareWal {
+                commit_info.reset();
+                commit_info.group_commit = true;
+            } else if !commit_info.group_commit {
+                return Err(LimboError::InternalError(
+                    "logical group commit attempted while an ordinary WAL commit is active"
+                        .to_string(),
+                ));
+            }
+        }
+
+        if let IOResult::IO(completion) = self.wait_for_spill_completions()? {
+            return Ok(IOResult::IO(completion));
+        }
+
+        match self.commit_wal_inner(WalAutoActions::empty(), SyncMode::Full, true)? {
+            IOResult::IO(completion) => Ok(IOResult::IO(completion)),
+            IOResult::Done(()) => {
+                let commit_info = self.commit_info.read();
+                turso_assert!(
+                    commit_info.state == CommitState::GroupPrepared,
+                    "group prepare must stop before publishing WAL frames",
+                    { "state": format!("{:?}", commit_info.state) }
+                );
+                let Some(last) = commit_info.prepared_frames.last() else {
+                    return Ok(IOResult::Done(None));
+                };
+                let Some(frame) = last.bufs.last() else {
+                    return Err(LimboError::InternalError(
+                        "prepared WAL batch has no final frame".to_string(),
+                    ));
+                };
+                let preceding_bytes = last.bufs.iter().take(last.bufs.len() - 1).try_fold(
+                    0u64,
+                    |total, buffer| {
+                        total
+                            .checked_add(buffer.len() as u64)
+                            .ok_or(LimboError::IntegerOverflow)
+                    },
+                )?;
+                Ok(IOResult::Done(Some(WalGroupCommitPatch {
+                    offset: last
+                        .offset
+                        .checked_add(preceding_bytes)
+                        .ok_or(LimboError::IntegerOverflow)?,
+                    frame: frame.clone(),
+                })))
+            }
+        }
+    }
+
+    /// Install and publish this pager's final commit frame after the shared
+    /// manifest is durable. Any failure after that decision is fatal to the
+    /// current process: recovery must replay the manifest before the database
+    /// is used again, and treating the transaction as rolled back would be a
+    /// correctness bug.
+    pub(crate) fn finish_wal_group_commit(&self) -> Result<IOResult<()>> {
+        let Some(wal) = self.wal.as_ref() else {
+            return Err(LimboError::InternalError(
+                "logical group commit requires a WAL pager".to_string(),
+            ));
+        };
+
+        loop {
+            let state = self.commit_info.read().state;
+            match state {
+                CommitState::GroupPrepared => {
+                    let patch = {
+                        let commit_info = self.commit_info.read();
+                        commit_info.prepared_frames.last().and_then(|last| {
+                            let frame = last.bufs.last()?.clone();
+                            let preceding_bytes = last
+                                .bufs
+                                .iter()
+                                .take(last.bufs.len() - 1)
+                                .map(|buffer| buffer.len() as u64)
+                                .sum::<u64>();
+                            Some((last.offset + preceding_bytes, frame))
+                        })
+                    };
+                    let Some((offset, frame)) = patch else {
+                        self.commit_info.write().state = CommitState::GroupCommitted;
+                        return Ok(IOResult::Done(()));
+                    };
+                    let expected = frame.len() as i32;
+                    let completion = Completion::new_write(move |result| {
+                        if let Ok(written) = result {
+                            turso_assert!(
+                                written == expected,
+                                "group commit patch was only partially written",
+                                { "written": written, "expected": expected }
+                            );
+                        }
+                    });
+                    let completion = wal.wal_file()?.pwrite(offset, frame, completion)?;
+                    let mut commit_info = self.commit_info.write();
+                    commit_info.completions.clear();
+                    commit_info.completions.push(completion.clone());
+                    commit_info.state = CommitState::GroupPatchWrite;
+                    if !completion.finished() {
+                        return Ok(IOResult::IO(IOCompletions(completion)));
+                    }
+                }
+                CommitState::GroupPatchWrite => {
+                    let completion = self
+                        .commit_info
+                        .read()
+                        .completions
+                        .first()
+                        .cloned()
+                        .expect("group patch write completion must be retained");
+                    if !completion.finished() {
+                        return Ok(IOResult::IO(IOCompletions(completion)));
+                    }
+                    if !completion.succeeded() {
+                        panic!(
+                            "logical group commit decision is durable but a participant WAL patch failed: {:?}",
+                            completion.get_error()
+                        );
+                    }
+                    let completion = wal.sync(self.get_sync_type())?;
+                    let mut commit_info = self.commit_info.write();
+                    commit_info.completions.clear();
+                    commit_info.completions.push(completion.clone());
+                    commit_info.state = CommitState::GroupPatchSync;
+                    if !completion.finished() {
+                        return Ok(IOResult::IO(IOCompletions(completion)));
+                    }
+                }
+                CommitState::GroupPatchSync => {
+                    let completion = self
+                        .commit_info
+                        .read()
+                        .completions
+                        .first()
+                        .cloned()
+                        .expect("group patch sync completion must be retained");
+                    if !completion.finished() {
+                        return Ok(IOResult::IO(IOCompletions(completion)));
+                    }
+                    if !completion.succeeded() {
+                        panic!(
+                            "logical group commit decision is durable but a participant WAL sync failed: {:?}",
+                            completion.get_error()
+                        );
+                    }
+
+                    let mut commit_info = self.commit_info.write();
+                    wal.commit_prepared_frames(&commit_info.prepared_frames);
+                    wal.finalize_committed_pages(&commit_info.prepared_frames);
+                    wal.finish_append_frames_commit()?;
+                    self.dirty_pages.write().clear();
+                    commit_info.completions.clear();
+                    commit_info.group_staged_final = None;
+                    commit_info.state = CommitState::GroupCommitted;
+                    return Ok(IOResult::Done(()));
+                }
+                CommitState::GroupCommitted => return Ok(IOResult::Done(())),
+                state => {
+                    return Err(LimboError::InternalError(format!(
+                        "cannot finish logical group commit from pager state {state:?}"
+                    )))
+                }
+            }
+        }
+    }
+
+    /// Release WAL locks after every participant is committed and the shared
+    /// manifest has been durably cleared.
+    pub(crate) fn end_wal_group_commit(&self) -> Result<()> {
+        turso_assert!(
+            self.commit_info.read().state == CommitState::GroupCommitted,
+            "group commit locks may only be released after participant publication"
+        );
+        self.clear_savepoints()?;
+        self.end_write_tx();
+        self.end_read_tx();
+        self.commit_wal_end();
+        Ok(())
+    }
+
+    pub(crate) fn wal_should_checkpoint(&self) -> bool {
+        self.wal.as_ref().is_some_and(|wal| wal.should_checkpoint())
     }
 
     pub fn commit_wal_end(&self) {
@@ -4301,12 +4552,33 @@ impl Pager {
                             self.dirty_pages.read().is_empty(),
                             "dirty pages must be empty if no frames prepared"
                         );
+                        if commit_info.group_commit {
+                            if wal.is_dirty() {
+                                return Err(LimboError::InternalError(
+                                    "logical group commit cannot finalize raw WAL frames without a commit patch"
+                                        .to_string(),
+                                ));
+                            }
+                            commit_info.state = CommitState::GroupPrepared;
+                        }
                         return Ok(IOResult::Done(()));
                     }
                     // Submit all WAL writes
                     let wal_file = wal.wal_file()?;
                     let mut batch = WriteBatch::new(wal_file);
-                    for prepared in &commit_info.prepared_frames {
+                    let last_index = commit_info.prepared_frames.len() - 1;
+                    for (index, prepared) in commit_info.prepared_frames.iter().enumerate() {
+                        if commit_info.group_commit && index == last_index {
+                            let staged =
+                                commit_info.group_staged_final.as_ref().ok_or_else(|| {
+                                    LimboError::InternalError(
+                                        "group commit is missing its uncommitted final WAL batch"
+                                            .to_string(),
+                                    )
+                                })?;
+                            batch.writev(staged.offset, &staged.bufs);
+                            continue;
+                        }
                         batch.writev(prepared.offset, &prepared.bufs);
                     }
                     commit_info.completions = batch.submit()?;
@@ -4368,9 +4640,10 @@ impl Pager {
                     let pending = self.commit_info.read().completions.first().cloned();
                     let need_fsync =
                         !self.commit_info.read().prepared_frames.is_empty() || wal.is_dirty();
+                    let group_commit = self.commit_info.read().group_commit;
                     let sync_c = match pending {
                         Some(c) => Some(c),
-                        None if sync_mode == SyncMode::Full && need_fsync => {
+                        None if (sync_mode == SyncMode::Full || group_commit) && need_fsync => {
                             let sync_c = wal.sync(self.get_sync_type())?;
                             self.commit_info.write().completions.push(sync_c.clone());
                             Some(sync_c)
@@ -4406,6 +4679,13 @@ impl Pager {
                         // Nothing to publish: the frames this fsync covered
                         // published themselves via finish_append_frames_commit()
                         // when they were appended.
+                        if commit_info.group_commit {
+                            commit_info.state = CommitState::GroupPrepared;
+                        }
+                        return Ok(IOResult::Done(()));
+                    }
+                    if commit_info.group_commit {
+                        commit_info.state = CommitState::GroupPrepared;
                         return Ok(IOResult::Done(()));
                     }
                     commit_info.state = CommitState::WalCommitDone;
@@ -4427,6 +4707,10 @@ impl Pager {
                     return Ok(IOResult::Done(()));
                 }
                 CommitState::AutoCheckpoint => panic!("checkpoint must be handled externally"),
+                CommitState::GroupPrepared
+                | CommitState::GroupPatchWrite
+                | CommitState::GroupPatchSync
+                | CommitState::GroupCommitted => return Ok(IOResult::Done(())),
             }
         }
     }
@@ -4450,6 +4734,27 @@ impl Pager {
         }
         // Chain from previous batch if any
         let prev = commit_info.prepared_frames.last();
+        if commit_info.group_commit && is_commit_frame {
+            let staged = wal.prepare_frames(&pages, page_sz, None, prev)?;
+            let prepared = wal.prepare_frames(&pages, page_sz, commit_flag, prev)?;
+            tracing::debug!(
+                "prepare_collected_frames(group): offset={}",
+                prepared.offset
+            );
+            turso_assert_eq!(
+                staged.offset,
+                prepared.offset,
+                "staged and committed WAL batches must replace the same bytes"
+            );
+            turso_assert_eq!(
+                staged.bufs.len(),
+                prepared.bufs.len(),
+                "staged and committed WAL batches must have the same frame count"
+            );
+            commit_info.group_staged_final = Some(staged);
+            commit_info.prepared_frames.push(prepared);
+            return Ok(());
+        }
         let prepared = wal.prepare_frames(&pages, page_sz, commit_flag, prev)?;
         tracing::debug!("prepare_collected_frames: offset={}", prepared.offset);
         commit_info.prepared_frames.push(prepared);

@@ -64,7 +64,7 @@ use crate::{
         metrics::StatementMetrics,
         vacuum::VacuumInPlaceOpContext,
     },
-    ValueRef, WalAutoActions,
+    CheckpointMode, ValueRef, WalAutoActions,
 };
 use smallvec::SmallVec;
 
@@ -184,8 +184,9 @@ pub enum StepResult {
     /// other threads' I/O is not starved.
     Yield,
     /// The statement asks the caller to wait for `duration` before stepping again,
-    /// e.g. because a busy handler decided to retry after a delay. Callers that don't
-    /// track time may treat this exactly like `IO`: drive the event loop and step again.
+    /// e.g. because a busy handler decided to retry after a delay. Blocking callers must
+    /// sleep for the requested duration. Async callers must arrange a timer that wakes
+    /// their task after the duration; stepping immediately can create a hot loop.
     Sleep {
         duration: std::time::Duration,
     },
@@ -204,6 +205,17 @@ enum CommitState {
     Committing,
     /// Committing attached database pagers after main pager commit is done.
     CommittingAttached,
+    /// Crash-safe commit across the main pager (when dirty) and every daily
+    /// pager changed by one logical time-partition transaction.
+    CommittingPartitions {
+        state: crate::partition::commit::LogicalGroupCommit,
+    },
+    /// Optional passive checkpoints after a partition group commit is already
+    /// durable and every participant write lock has been released.
+    CheckpointingPartitions {
+        pagers: Vec<crate::partition::commit::GroupCommitPager>,
+        index: usize,
+    },
     CommittingMvcc {
         state_machine: StateMachine<Box<MvccCommitStateMachine>>,
     },
@@ -224,7 +236,15 @@ impl CommitState {
             CommitState::CommittingAttachedMvcc { state_machine, .. } => {
                 state_machine.inner_mut().cleanup_mvcc_checkpoint_state()
             }
-            CommitState::Ready | CommitState::Committing | CommitState::CommittingAttached => {}
+            CommitState::Ready
+            | CommitState::Committing
+            | CommitState::CommittingAttached
+            | CommitState::CommittingPartitions { .. } => {}
+            CommitState::CheckpointingPartitions { pagers, .. } => {
+                for participant in pagers {
+                    participant.pager.cleanup_after_auto_checkpoint_failure();
+                }
+            }
         }
     }
 
@@ -261,6 +281,13 @@ impl CommitState {
         connection.rollback_attached_mvcc_txs(true);
         connection.rollback_attached_wal_txns();
         connection.rollback_temp_schema();
+    }
+
+    fn partition_decision_is_durable(&self) -> bool {
+        matches!(
+            self,
+            CommitState::CommittingPartitions { state } if state.decision_durable()
+        )
     }
 }
 
@@ -1044,6 +1071,10 @@ impl ProgramState {
         // CheckpointStateMachine again, so release its checkpoint lock before
         // replacing commit_state with Ready.
         self.commit_state.cleanup_mvcc_checkpoint_state();
+        assert!(
+            !self.commit_state.partition_decision_is_durable(),
+            "a statement cannot be reset after its logical partition commit decision became durable"
+        );
         self.active_op_state.clear();
         self.seek_state = OpSeekState::Start;
         self.commit_state = CommitState::Ready;
@@ -1251,6 +1282,9 @@ impl ProgramState {
         pager: &Arc<Pager>,
         write: bool,
     ) -> Result<IOResult<()>> {
+        if self.has_stmt_transaction {
+            return connection.begin_partition_statement_savepoints();
+        }
         let in_explicit_txn = !connection.auto_commit.load(Ordering::SeqCst);
         if write && in_explicit_txn {
             // Check if MVCC is active - if so, use MVCC savepoints instead of pager savepoints
@@ -1284,6 +1318,9 @@ impl ProgramState {
         // Reset the immediate foreign key violations counter to 0. If this is nonzero when the statement completes, the statement subtransaction will roll back.
         self.fk_immediate_violations_during_stmt
             .store(0, Ordering::Release);
+        if write && in_explicit_txn && connection.mv_store().is_none() {
+            crate::return_if_io!(connection.begin_partition_statement_savepoints());
+        }
         Ok(IOResult::Done(()))
     }
 
@@ -1406,7 +1443,11 @@ impl ProgramState {
         for p in &attached_pagers {
             p.stop_use_subjournal();
         }
-        result
+        let partition_result = connection.end_partition_statement_savepoints(matches!(
+            end_statement,
+            EndStatement::RollbackSavepoint
+        ));
+        result.and(partition_result)
     }
 
     /// Gets or creates a bloom filter for the given cursor ID.
@@ -2243,6 +2284,17 @@ impl Program {
             program_state.commit_state,
             tx_state,
         );
+        if matches!(
+            program_state.commit_state,
+            CommitState::CommittingPartitions { .. } | CommitState::CheckpointingPartitions { .. }
+        ) {
+            return self.step_end_partition_group_commit(&pager, &connection, program_state);
+        }
+        let has_partition_writes = connection
+            .with_partition_pagers(|pagers| pagers.iter().any(|pager| pager.holds_write_lock()));
+        if auto_commit && !rollback && has_partition_writes {
+            return self.step_end_partition_group_commit(&pager, &connection, program_state);
+        }
         if matches!(program_state.commit_state, CommitState::Committing) {
             // Normally a resumed commit still has an open write transaction.
             // The exception is the post-commit auto-checkpoint: commit_tx has
@@ -2310,6 +2362,152 @@ impl Program {
         } else {
             Ok(IOResult::Done(()))
         }
+    }
+
+    fn step_end_partition_group_commit(
+        &self,
+        pager: &Arc<Pager>,
+        connection: &Arc<Connection>,
+        program_state: &mut ProgramState,
+    ) -> Result<IOResult<()>> {
+        if let CommitState::CheckpointingPartitions { pagers, index } =
+            &mut program_state.commit_state
+        {
+            while *index < pagers.len() {
+                match pagers[*index].pager.checkpoint(
+                    CheckpointMode::Passive {
+                        upper_bound_inclusive: None,
+                    },
+                    connection.get_sync_mode(),
+                    false,
+                ) {
+                    Ok(IOResult::IO(completion)) => return Ok(IOResult::IO(completion)),
+                    Ok(IOResult::Done(_)) => *index += 1,
+                    Err(error) => {
+                        tracing::debug!(
+                            "time-partition auto-checkpoint failed for pager {}: {error}",
+                            *index
+                        );
+                        pagers[*index].pager.cleanup_after_auto_checkpoint_failure();
+                        *index += 1;
+                    }
+                }
+            }
+            program_state.commit_state = CommitState::Ready;
+            return self.finish_partition_group_commit(connection, pager, program_state);
+        }
+
+        if matches!(program_state.commit_state, CommitState::Ready) {
+            let attached_write = connection.with_all_attached_pagers_with_index(|pagers| {
+                pagers.iter().any(|(database_id, pager)| {
+                    *database_id != crate::TEMP_DB_ID && pager.holds_write_lock()
+                })
+            });
+            if attached_write {
+                return Err(LimboError::InvalidArgument(
+                    "a transaction cannot write both a native time-partitioned table and an attached database"
+                        .to_string(),
+                ));
+            }
+
+            let mut participants = connection.partition_write_pagers();
+            if pager.holds_write_lock() {
+                participants.push(crate::partition::commit::GroupCommitPager {
+                    wal_path: connection.db.wal_path().to_string(),
+                    pager: pager.clone(),
+                });
+            }
+            let state = crate::partition::commit::LogicalGroupCommit::new(
+                &connection.db.path,
+                participants,
+            )?;
+            #[cfg(feature = "test_helper")]
+            let state = {
+                let mut state = state;
+                state.set_test_hook(connection.db.partition_test_hook());
+                state
+            };
+            program_state.commit_state = CommitState::CommittingPartitions { state };
+        }
+
+        let result = {
+            let CommitState::CommittingPartitions { state } = &mut program_state.commit_state
+            else {
+                return Err(LimboError::InternalError(
+                    "partition group commit resumed from an invalid VDBE state".to_string(),
+                ));
+            };
+            state.step(&connection.db.io, connection.get_sync_type())?
+        };
+        if let IOResult::IO(completion) = result {
+            return Ok(IOResult::IO(completion));
+        }
+
+        let group = match std::mem::replace(&mut program_state.commit_state, CommitState::Ready) {
+            CommitState::CommittingPartitions { state } => state,
+            _ => unreachable!("logical partition commit state changed while it was stepping"),
+        };
+        let participant_pagers = group.into_pagers();
+        for participant in &participant_pagers {
+            participant.pager.end_wal_group_commit()?;
+        }
+
+        let schema_did_change = matches!(
+            connection.get_tx_state(),
+            TransactionState::Write {
+                schema_did_change: true
+            }
+        );
+        if schema_did_change {
+            connection
+                .db
+                .update_schema_if_newer(connection.schema.read().clone());
+        }
+        connection.set_tx_state(TransactionState::None);
+
+        let checkpoint_pagers = if connection
+            .wal_auto_actions()
+            .contains(WalAutoActions::Checkpoint)
+        {
+            participant_pagers
+                .into_iter()
+                .filter(|participant| participant.pager.wal_should_checkpoint())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !checkpoint_pagers.is_empty() {
+            program_state.commit_state = CommitState::CheckpointingPartitions {
+                pagers: checkpoint_pagers,
+                index: 0,
+            };
+            return self.step_end_partition_group_commit(pager, connection, program_state);
+        }
+
+        self.finish_partition_group_commit(connection, pager, program_state)
+    }
+
+    fn finish_partition_group_commit(
+        &self,
+        connection: &Arc<Connection>,
+        pager: &Arc<Pager>,
+        program_state: &mut ProgramState,
+    ) -> Result<IOResult<()>> {
+        // TEMP is connection-local and disappears on crash, so it does not
+        // participate in the durable manifest. Finish it only after every
+        // persistent participant is committed.
+        match self.end_attached_write_txns(connection, false)? {
+            IOResult::Done(()) => {}
+            IOResult::IO(completion) => {
+                program_state.commit_state = CommitState::CommittingAttached;
+                return Ok(IOResult::IO(completion));
+            }
+        }
+        if pager.holds_read_lock() {
+            pager.end_read_tx();
+        }
+        self.end_attached_read_txns(connection);
+        Ok(IOResult::Done(()))
     }
 
     /// Commit MVCC transactions across all databases in a multi-phase protocol:
@@ -2538,7 +2736,7 @@ impl Program {
         connection: &Connection,
         rollback: bool,
     ) -> Result<IOResult<()>> {
-        connection.with_all_attached_pagers_with_index(|pagers| {
+        match connection.with_all_attached_pagers_with_index(|pagers| {
             for (db_id, attached_pager) in pagers {
                 let db_id = *db_id;
                 // MVCC-enabled attached DBs are committed in commit_txn_mvcc phase 2
@@ -2579,6 +2777,33 @@ impl Program {
                 }
             }
             Ok(IOResult::Done(()))
+        })? {
+            IOResult::Done(()) => {}
+            IOResult::IO(io) => return Ok(IOResult::IO(io)),
+        }
+
+        connection.with_partition_pagers(|pagers| {
+            for partition_pager in pagers {
+                if !partition_pager.holds_write_lock() {
+                    continue;
+                }
+                if rollback {
+                    partition_pager.rollback_attached();
+                    continue;
+                }
+                match partition_pager.commit_wal(
+                    WalAutoActions::empty(),
+                    SyncMode::Normal,
+                    false,
+                )? {
+                    IOResult::Done(_) => {}
+                    IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                }
+                partition_pager.end_write_tx();
+                partition_pager.end_read_tx();
+                partition_pager.commit_wal_end();
+            }
+            Ok(IOResult::Done(()))
         })
     }
 
@@ -2598,7 +2823,15 @@ impl Program {
                     attached_pager.end_read_tx();
                 }
             });
-        })
+        });
+        connection.with_partition_pagers(|pagers| {
+            for pager in pagers {
+                if !pager.holds_write_lock() && pager.holds_read_lock() {
+                    pager.end_read_tx();
+                }
+            }
+        });
+        connection.clear_partition_transaction_state();
     }
 
     #[instrument(skip(self, commit_state, mv_store), level = Level::DEBUG)]
@@ -2655,6 +2888,10 @@ impl Program {
         // state machine cannot run its own error cleanup. abort() is the first
         // statement cleanup path that still owns that commit_state.
         state.commit_state.cleanup_mvcc_checkpoint_state();
+        assert!(
+            !state.commit_state.partition_decision_is_durable(),
+            "a durable logical partition commit must finish before statement abort"
+        );
         // If a CommitStateMachine was non-terminal when the program was
         // aborted — Statement dropped mid-IO yield, or `?` propagated a Busy
         // out of BeginCommitLogicalLog / SyncLogicalLog — release the locks

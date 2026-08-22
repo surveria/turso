@@ -42,6 +42,7 @@ impl Rows {
         struct Next {
             columns: usize,
             stmt: Statement,
+            sleep: Option<futures_timer::Delay>,
         }
 
         impl Future for Next {
@@ -51,7 +52,8 @@ impl Rows {
                 self: std::pin::Pin<&mut Self>,
                 cx: &mut std::task::Context<'_>,
             ) -> std::task::Poll<Self::Output> {
-                self.stmt.step(Some(self.columns), cx)
+                let this = self.get_mut();
+                this.stmt.step(Some(this.columns), cx, &mut this.sleep)
             }
         }
 
@@ -60,6 +62,7 @@ impl Rows {
         let next = Next {
             columns: self.inner.inner.lock().unwrap().column_count(),
             stmt: self.inner.clone(),
+            sleep: None,
         };
 
         next.await

@@ -100,6 +100,26 @@ pub fn get_file_id(path: &str) -> Result<FileId, std::io::Error> {
     })
 }
 
+#[cfg(unix)]
+pub(crate) fn sync_parent_directory_blocking(path: &std::path::Path) -> crate::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let directory = std::fs::File::open(parent)
+        .map_err(|error| crate::error::io_error(error, "open parent directory"))?;
+    let result = unsafe { libc::fsync(directory.as_raw_fd()) };
+    if result == -1 {
+        return Err(crate::error::io_error(
+            std::io::Error::last_os_error(),
+            "sync parent directory",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 pub fn get_file_id(path: &str) -> Result<FileId, std::io::Error> {
     use std::os::windows::io::AsRawHandle;
@@ -431,8 +451,36 @@ pub trait IO: Clock + Send + Sync {
     // remove_file is used in the sync-engine
     fn remove_file(&self, path: &str) -> Result<()>;
 
+    /// Atomically replace `to` with `from` when the backend supports durable
+    /// host-file publication. Virtual backends may leave this unsupported.
+    fn rename_file(&self, _from: &str, _to: &str) -> Result<()> {
+        Err(crate::LimboError::InvalidArgument(
+            "atomic file rename is not supported by this IO backend".to_string(),
+        ))
+    }
+
+    /// Make creation of `path` durable when the backend has a host directory
+    /// entry to sync. In-memory and virtual backends complete this as a no-op;
+    /// host filesystem backends should fsync the parent directory.
+    fn sync_parent_directory(
+        &self,
+        _path: &str,
+        completion: Completion,
+        _sync_type: FileSyncType,
+    ) -> Result<Completion> {
+        completion.complete(0);
+        Ok(completion)
+    }
+
     /// Whether this IO backend can back host-filesystem shared WAL coordination.
     fn supports_shared_wal_coordination(&self) -> bool {
+        false
+    }
+
+    /// Whether paths opened by this backend are ordinary host files whose
+    /// parent directories can be scanned, created, renamed, and synced by the
+    /// native time-partition layer.
+    fn supports_time_partition_files(&self) -> bool {
         false
     }
 

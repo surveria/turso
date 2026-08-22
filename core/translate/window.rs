@@ -3219,6 +3219,7 @@ fn emit_function_step(
                         record_reg: state.registers + 2,
                         unpacked_start: Some(state.registers),
                         unpacked_count: Some(2),
+                        partition_key_reg: None,
                         flags: IdxInsertFlags::new(),
                     });
                     program.preassign_label_to_next_insn(label_skip);

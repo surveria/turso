@@ -583,9 +583,6 @@ impl Statement {
             if now < busy_state.timeout() {
                 // The timeout has not been reached yet: ask the caller to wait
                 // out the remaining delay before stepping again.
-                if let Some(waker) = waker {
-                    waker.wake_by_ref();
-                }
                 return Ok(StepResult::Sleep {
                     duration: busy_state.get_delay(now),
                 });
@@ -662,9 +659,6 @@ impl Statement {
             if busy_state.invoke(&handler, now) {
                 // Handler says retry: ask the caller to wait out the backoff
                 // delay before stepping again.
-                if let Some(waker) = waker {
-                    waker.wake_by_ref();
-                }
                 res = Ok(StepResult::Sleep {
                     duration: busy_state.get_delay(now),
                 });
@@ -728,9 +722,8 @@ impl Statement {
         loop {
             match self.step()? {
                 vdbe::StepResult::Done => return Ok(()),
-                vdbe::StepResult::IO | vdbe::StepResult::Yield | vdbe::StepResult::Sleep { .. } => {
-                    self.pager.io.step()?
-                }
+                vdbe::StepResult::IO | vdbe::StepResult::Yield => self.pager.io.step()?,
+                vdbe::StepResult::Sleep { duration } => self.pager.io.sleep(duration),
                 vdbe::StepResult::Row => continue,
                 vdbe::StepResult::Interrupt | vdbe::StepResult::Busy => {
                     return Err(LimboError::Busy)
@@ -744,9 +737,8 @@ impl Statement {
         loop {
             match self.step()? {
                 vdbe::StepResult::Done => return Ok(values),
-                vdbe::StepResult::IO | vdbe::StepResult::Yield | vdbe::StepResult::Sleep { .. } => {
-                    self.pager.io.step()?
-                }
+                vdbe::StepResult::IO | vdbe::StepResult::Yield => self.pager.io.step()?,
+                vdbe::StepResult::Sleep { duration } => self.pager.io.sleep(duration),
                 vdbe::StepResult::Row => {
                     values.push(self.row().unwrap().get_values().cloned().collect());
                     continue;
@@ -766,9 +758,8 @@ impl Statement {
         loop {
             match self.step()? {
                 vdbe::StepResult::Done => break,
-                vdbe::StepResult::IO | vdbe::StepResult::Yield | vdbe::StepResult::Sleep { .. } => {
-                    self.pager.io.step()?
-                }
+                vdbe::StepResult::IO | vdbe::StepResult::Yield => self.pager.io.step()?,
+                vdbe::StepResult::Sleep { duration } => self.pager.io.sleep(duration),
                 vdbe::StepResult::Row => {
                     func(self.row().expect("row should be present"))?;
                 }
@@ -848,11 +839,12 @@ impl Statement {
         let result = loop {
             match self.step()? {
                 vdbe::StepResult::Done => break None,
-                vdbe::StepResult::IO | vdbe::StepResult::Yield | vdbe::StepResult::Sleep { .. } => {
+                vdbe::StepResult::IO | vdbe::StepResult::Yield => {
                     pre_io_func()?;
                     self.pager.io.step()?;
                     post_io_func()?;
                 }
+                vdbe::StepResult::Sleep { duration } => self.pager.io.sleep(duration),
                 vdbe::StepResult::Row => break Some(self.row().expect("row should be present")),
                 vdbe::StepResult::Interrupt => return Err(LimboError::Interrupt),
                 vdbe::StepResult::Busy => return Err(LimboError::Busy),

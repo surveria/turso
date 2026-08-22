@@ -731,6 +731,7 @@ fn validate(
         options,
         columns,
         constraints,
+        ..
     } = &body
     {
         let column_names: Vec<&str> = columns.iter().map(|c| c.col_name.as_str()).collect();
@@ -1122,6 +1123,7 @@ pub fn translate_create_table(
                 columns: col_defs,
                 constraints: vec![],
                 options: ast::TableOptions::empty(),
+                partition: None,
             };
             (body, Some(info))
         }
@@ -1137,6 +1139,22 @@ pub fn translate_create_table(
     program.begin_write_on_database(database_id, schema_cookie)?;
     let normalized_tbl_name = normalize_ident(tbl_name.name.as_str());
     validate(&body, &normalized_tbl_name, resolver, connection)?;
+
+    let creates_time_partition = matches!(
+        &body,
+        ast::CreateTableBody::ColumnsAndConstraints {
+            partition: Some(_),
+            ..
+        }
+    );
+    if creates_time_partition {
+        #[cfg(not(feature = "fs"))]
+        bail_parse_error!("native time partitioning requires filesystem support");
+        if database_id != crate::MAIN_DB_ID {
+            bail_parse_error!("time-partitioned tables are supported only in the main database");
+        }
+        connection.validate_time_partition_runtime()?;
+    }
 
     // Gate array column types behind the experimental custom types flag.
     if !connection.experimental_custom_types_enabled() {
@@ -2065,6 +2083,40 @@ pub fn translate_drop_table(
     let indices: Vec<_> = resolver.with_schema(database_id, |s| {
         s.get_indices(tbl_name.name.as_str()).cloned().collect()
     });
+
+    // Daily database files keep ordinary table/index schemas so they remain
+    // valid SQLite databases. Clear every physical B-tree before removing the
+    // logical schema entry. The existing main-file Destroy opcodes below still
+    // free the unused logical roots, while these cursor-driven clears are
+    // routed through the native partition cursor and join the same crash-safe
+    // multi-file commit. This also makes DROP followed by CREATE of the same
+    // table name start empty even before stale physical schemas are reconciled.
+    if database_id == crate::MAIN_DB_ID
+        && table
+            .btree()
+            .is_some_and(|table| table.partition_spec.is_some())
+    {
+        for index in &indices {
+            let cursor_id = program.alloc_cursor_index(None, index)?;
+            program.emit_insn(Insn::OpenWrite {
+                cursor_id,
+                root_page: index.root_page.into(),
+                db: database_id,
+            });
+            program.emit_insn(Insn::ResetSorter { cursor_id });
+        }
+        let table = table
+            .btree()
+            .expect("partitioned table was checked to be a B-tree table");
+        let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(table.clone()));
+        program.emit_insn(Insn::OpenWrite {
+            cursor_id,
+            root_page: table.root_page.into(),
+            db: database_id,
+        });
+        program.emit_insn(Insn::ResetSorter { cursor_id });
+    }
+
     for index in &indices {
         if index.index_method.is_some() && !index.is_backing_btree_index() {
             // Index methods without backing btree need special destroy handling

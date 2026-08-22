@@ -72,6 +72,7 @@ pub(super) fn open_in_seek_source_cursor(
                     record_reg,
                     unpacked_start: Some(val_reg),
                     unpacked_count: Some(1),
+                    partition_key_reg: None,
                     flags: IdxInsertFlags::new().no_op_duplicate(),
                 });
             }

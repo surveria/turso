@@ -250,6 +250,7 @@ pub fn emit_columns_to_destination(
                     record_reg,
                     unpacked_start: None,
                     unpacked_count: None,
+                    partition_key_reg: None,
                     flags: IdxInsertFlags::new().no_op_duplicate(),
                 });
             }
@@ -351,6 +352,7 @@ pub fn emit_columns_to_destination(
                     record_reg,
                     unpacked_start: Some(start_reg),
                     unpacked_count: Some(to_u32(num_columns)),
+                    partition_key_reg: None,
                     flags: IdxInsertFlags::new().no_op_duplicate().use_seek(true),
                 });
                 skip_seen_row
@@ -411,6 +413,7 @@ pub fn emit_columns_to_destination(
                 record_reg,
                 unpacked_start: None,
                 unpacked_count: None,
+                partition_key_reg: None,
                 flags: IdxInsertFlags::new().no_op_duplicate(),
             });
 

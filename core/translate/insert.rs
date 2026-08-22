@@ -1352,6 +1352,13 @@ fn emit_partial_index_check(
 // We re-check partial-index predicates against the NEW image, produce packed records,
 // and insert into all applicable indexes, we do not re-probe uniqueness here, as preflight
 // already guaranteed non-conflict.
+fn partition_key_register(table: &BTreeTable, insertion: &Insertion<'_>) -> Option<usize> {
+    let spec = table.partition_spec.as_ref()?;
+    insertion
+        .get_col_mapping_by_name(spec.column.as_str())
+        .map(|mapping| mapping.register)
+}
+
 fn emit_commit_phase(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -1413,6 +1420,7 @@ fn emit_commit_phase(
             record_reg,
             unpacked_start: Some(idx_start_reg),
             unpacked_count: Some((num_cols + 1) as u32),
+            partition_key_reg: partition_key_register(ctx.table, insertion),
             flags: IdxInsertFlags::new().nchange(true),
         });
 
@@ -3038,6 +3046,7 @@ fn emit_index_uniqueness_check(
             position,
             upsert_catch_all,
             preflight,
+            partition_key_register(ctx.table, insertion),
         )?;
     } else {
         // Non-unique index: insert eagerly only for REPLACE (which doesn't use commit phase).
@@ -3056,6 +3065,7 @@ fn emit_index_uniqueness_check(
                 record_reg,
                 unpacked_start: Some(idx_start_reg),
                 unpacked_count: Some((num_cols + 1) as u32),
+                partition_key_reg: partition_key_register(ctx.table, insertion),
                 flags: IdxInsertFlags::new().nchange(true),
             });
         }
@@ -3081,6 +3091,7 @@ fn emit_unique_index_check(
     position: Option<usize>,
     upsert_catch_all: Option<usize>,
     preflight: &mut PreflightCtx,
+    partition_key_reg: Option<usize>,
 ) -> Result<()> {
     let aff = index
         .columns
@@ -3208,6 +3219,7 @@ fn emit_unique_index_check(
                 record_reg,
                 unpacked_start: Some(idx_start_reg),
                 unpacked_count: Some((num_cols + 1) as u32),
+                partition_key_reg,
                 flags: IdxInsertFlags::new().nchange(true),
             });
         }

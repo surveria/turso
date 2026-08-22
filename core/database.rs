@@ -323,6 +323,9 @@ fn new_header_read_completion(buf: Arc<Buffer>) -> Completion {
 pub enum OpenDbAsyncPhase {
     #[default]
     Init,
+    /// Replay a durable logical time-partition commit before any ordinary WAL
+    /// recovery can expose only a subset of its participant files.
+    RecoveringPartitionCommit,
     /// Drives `Database::header_validation` (header validation + WAL recovery)
     /// as a sub state machine so WAL recovery on open does not block.
     ValidatingHeader,
@@ -425,6 +428,8 @@ pub struct OpenDbAsyncState {
     building_db: Option<Database>,
     /// Sub state machine for `header_validation`, driven in ValidatingHeader.
     header_validation_state: HeaderValidationState,
+    /// Open-time recovery for a logical commit spanning time-range database files.
+    partition_commit_recovery: Option<crate::partition::commit::ManifestRecovery>,
     /// The dedicated bootstrap connection used by `BootstrapMvStore`, held
     /// across yields from `MvStore::bootstrap_nonblock`.
     mvcc_bootstrap_conn: Option<Arc<Connection>>,
@@ -452,6 +457,7 @@ impl OpenDbAsyncState {
             registry_key: None,
             building_db: None,
             header_validation_state: HeaderValidationState::default(),
+            partition_commit_recovery: None,
             mvcc_bootstrap_conn: None,
             mvcc_bootstrap_state: mvcc::database::BootstrapState::default(),
         }
@@ -556,6 +562,16 @@ pub struct Database<A: alloc::ConcurrentAllocator = alloc::DynAllocator> {
     // Encryption
     encryption_cipher_mode: AtomicCipherMode,
     page_codec_id: Option<PageCodecId>,
+    /// Shared catalog for every time-partitioned table in this logical database.
+    pub(crate) partition_catalog: crate::partition::PartitionCatalog,
+    pub(crate) partition_access: Arc<crate::partition::PartitionAccess>,
+    /// Weak connection registry used only to close time-range handles before a
+    /// partition is physically removed. It does not keep connections alive.
+    pub(crate) partition_connections: Mutex<Vec<Weak<Connection>>>,
+    /// Exact crash and failure boundaries used by the standalone readiness
+    /// harness. This field does not exist in production builds.
+    #[cfg(feature = "test_helper")]
+    pub(crate) partition_test_hook: RwLock<Option<crate::partition::SharedPartitionTestHook>>,
 }
 
 // SAFETY: This needs to be audited for thread safety.
@@ -616,6 +632,10 @@ impl fmt::Debug for Database {
 }
 
 impl Database {
+    pub(crate) fn wal_path(&self) -> &str {
+        &self.wal_path
+    }
+
     /// Returns true if this database is backed by MemoryIO.
     pub fn is_in_memory_db(&self) -> bool {
         is_memory_like(&self.path)
@@ -636,6 +656,7 @@ impl Database {
     ) -> Result<Self> {
         let path = path.into();
         let wal_path = wal_path.into();
+        let partition_catalog = crate::partition::PartitionCatalog::for_database_path(&path);
         let shared_wal = WalFileShared::new_noop();
         let mv_store = ArcSwapOption::empty();
 
@@ -695,6 +716,12 @@ impl Database {
                 encryption_cipher_mode.unwrap_or(CipherMode::None),
             ),
             page_codec_id,
+
+            partition_catalog,
+            partition_access: Arc::new(crate::partition::PartitionAccess::default()),
+            partition_connections: Mutex::new(Vec::new()),
+            #[cfg(feature = "test_helper")]
+            partition_test_hook: RwLock::new(None),
 
             durable_storage: None,
         };
@@ -1011,7 +1038,7 @@ impl Database {
     /// when a registry hit short-circuits the open (only possible when
     /// `use_registry` is set).
     #[cfg(feature = "fs")]
-    fn resolve_default_storage(
+    pub(crate) fn resolve_default_storage(
         io: &Arc<dyn IO>,
         path: &str,
         options: &mut OpenOptions,
@@ -1403,7 +1430,31 @@ impl Database {
                     state.building_db = Some(db);
                     state.encryption_key = encryption_key;
                     state.header_validation_state = HeaderValidationState::default();
-                    state.phase = OpenDbAsyncPhase::ValidatingHeader;
+                    if io.supports_time_partition_files() {
+                        state.partition_commit_recovery =
+                            Some(crate::partition::commit::ManifestRecovery::new(
+                                path,
+                                wal_path,
+                                flags.contains(OpenFlags::ReadOnly),
+                            ));
+                        state.phase = OpenDbAsyncPhase::RecoveringPartitionCommit;
+                    } else {
+                        state.phase = OpenDbAsyncPhase::ValidatingHeader;
+                    }
+                }
+
+                OpenDbAsyncPhase::RecoveringPartitionCommit => {
+                    let recovery = state
+                        .partition_commit_recovery
+                        .as_mut()
+                        .expect("partition commit recovery must be set in Init phase");
+                    match recovery.step(&io, crate::io::FileSyncType::Fsync)? {
+                        IOResult::IO(completion) => return Ok(IOResult::IO(completion)),
+                        IOResult::Done(()) => {
+                            state.partition_commit_recovery = None;
+                            state.phase = OpenDbAsyncPhase::ValidatingHeader;
+                        }
+                    }
                 }
 
                 OpenDbAsyncPhase::ValidatingHeader => {
@@ -1517,6 +1568,12 @@ impl Database {
                     match result {
                         Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),
                         Ok(IOResult::Done(())) => {
+                            state
+                                .db
+                                .as_ref()
+                                .expect("db must be initialized in Init phase")
+                                .partition_catalog
+                                .refresh_from_schema(schema);
                             // Release the schema lock
                             state.schema_guard = None;
                         }
@@ -2354,6 +2411,14 @@ impl Database {
             closed: AtomicBool::new(false),
             temp: crate::connection::TempDbContext::new(),
             attached_databases: RwLock::new(DatabaseCatalog::new()),
+            partition_handles: RwLock::new(HashMap::default()),
+            partition_routes: Mutex::new(HashMap::default()),
+            partition_snapshot_active: AtomicBool::new(false),
+            partition_snapshot_descriptors: Mutex::new(HashMap::default()),
+            partition_transaction_leases: Mutex::new(HashMap::default()),
+            partition_access_guard: Mutex::new(None),
+            partition_statement_savepoint_active: AtomicBool::new(false),
+            partition_statement_savepoint_pagers: Mutex::new(Vec::new()),
             query_only: AtomicBool::new(false),
             vdbe_trace: AtomicBool::new(false),
             dml_require_where: AtomicBool::new(false),
@@ -2399,10 +2464,16 @@ impl Database {
             named_savepoints: RwLock::new(Vec::new()),
             schema_reparse_in_progress: AtomicBool::new(false),
             prepare_context_generation: AtomicU64::new(0),
+            partition_catalog_generation: AtomicU64::new(self.partition_catalog.generation()),
             sequence_currvals: RwLock::new(HashMap::default()),
         });
         self.n_connections
             .fetch_add(1, crate::sync::atomic::Ordering::SeqCst);
+        {
+            let mut connections = self.partition_connections.lock();
+            connections.retain(|connection| connection.strong_count() != 0);
+            connections.push(Arc::downgrade(&conn));
+        }
         let builtin_syms = self.builtin_syms.read();
         // add built-in extensions symbols to the connection to prevent having to load each time
         conn.syms.write().extend(&builtin_syms);
@@ -3071,6 +3142,7 @@ impl Database {
     }
 
     pub(crate) fn replace_schema(&self, schema: Arc<Schema>) {
+        self.partition_catalog.refresh_from_schema(&schema);
         *self.schema.lock() = schema;
     }
 
@@ -3116,6 +3188,7 @@ impl Database {
                 schema.schema_version,
                 another.schema_version
             );
+            self.partition_catalog.refresh_from_schema(&another);
             *schema = another;
         } else {
             tracing::debug!(
@@ -3172,6 +3245,202 @@ impl Database {
 
     pub fn experimental_without_rowid_enabled(&self) -> bool {
         self.opts.enable_without_rowid
+    }
+
+    /// Return the exact physical ranges currently visible to new transactions.
+    pub fn time_partitions(&self) -> Result<Vec<crate::partition::PartitionRange>> {
+        #[cfg(feature = "fs")]
+        self.partition_catalog.rescan_files()?;
+        Ok(self
+            .partition_catalog
+            .active_descriptors()
+            .into_iter()
+            .map(|descriptor| descriptor.range())
+            .collect())
+    }
+
+    /// Return the interval used to route newly written timestamps.
+    pub fn time_partition_interval_micros(&self) -> i64 {
+        self.partition_catalog.interval_micros()
+    }
+
+    /// Change the interval used for new physical files. Existing files keep
+    /// their exact ranges and remain visible to every logical query.
+    pub fn set_time_partition_interval_micros(&self, interval_micros: i64) -> Result<()> {
+        let _guard = self
+            .partition_access
+            .try_acquire(true)
+            .ok_or(LimboError::Busy)?;
+        self.partition_catalog.set_interval_micros(interval_micros)
+    }
+
+    /// Install or remove the exact-boundary hook used by the standalone
+    /// native-partition readiness harness.
+    #[cfg(feature = "test_helper")]
+    pub fn set_partition_test_hook(
+        &self,
+        hook: Option<Arc<dyn crate::partition::PartitionTestHook>>,
+    ) {
+        *self.partition_test_hook.write() = hook;
+    }
+
+    #[cfg(feature = "test_helper")]
+    pub(crate) fn partition_test_hook(&self) -> Option<crate::partition::SharedPartitionTestHook> {
+        self.partition_test_hook.read().clone()
+    }
+
+    #[cfg(feature = "test_helper")]
+    fn reach_partition_test_point(
+        &self,
+        point: crate::partition::PartitionTestPoint,
+    ) -> Result<()> {
+        if let Some(hook) = self.partition_test_hook() {
+            hook.at_point(point)?;
+        }
+        Ok(())
+    }
+
+    /// Remove the one physical range containing `timestamp_micros`.
+    ///
+    /// The first call hides the range from new transactions. If an older
+    /// statement or transaction still pins it, this returns `Busy`; retrying
+    /// after that work finishes completes the physical removal.
+    #[cfg(feature = "fs")]
+    pub fn delete_time_partition(
+        &self,
+        timestamp_micros: i64,
+    ) -> Result<crate::partition::PartitionRange> {
+        let descriptor = self
+            .partition_catalog
+            .begin_retire_timestamp(timestamp_micros)?;
+        self.delete_time_partition_descriptor(descriptor)
+    }
+
+    /// Remove one exact physical time range. This remains unambiguous after
+    /// interval changes create overlapping historical and current ranges.
+    #[cfg(feature = "fs")]
+    pub fn delete_time_partition_range(
+        &self,
+        range: crate::partition::PartitionRange,
+    ) -> Result<crate::partition::PartitionRange> {
+        let descriptor = self.partition_catalog.begin_retire_range(range)?;
+        self.delete_time_partition_descriptor(descriptor)
+    }
+
+    #[cfg(feature = "fs")]
+    fn delete_time_partition_descriptor(
+        &self,
+        descriptor: Arc<crate::partition::PartitionDescriptor>,
+    ) -> Result<crate::partition::PartitionRange> {
+        #[cfg(feature = "test_helper")]
+        self.reach_partition_test_point(crate::partition::PartitionTestPoint::PartitionHidden)?;
+        if descriptor.lease_count() != 0 {
+            return Err(LimboError::Busy);
+        }
+
+        let connections: Vec<_> = {
+            let mut registered = self.partition_connections.lock();
+            let mut live = Vec::with_capacity(registered.len());
+            registered.retain(|connection| {
+                if let Some(connection) = connection.upgrade() {
+                    live.push(connection);
+                    true
+                } else {
+                    false
+                }
+            });
+            live
+        };
+        for connection in &connections {
+            if let Some(handle) = connection
+                .partition_handles
+                .read()
+                .get(&descriptor.range())
+                .filter(|handle| Arc::ptr_eq(&handle.descriptor, &descriptor))
+            {
+                if handle.pager.holds_read_lock() || handle.pager.holds_write_lock() {
+                    return Err(LimboError::Busy);
+                }
+            }
+        }
+        let mut removed_handles = Vec::new();
+        for connection in &connections {
+            let removed = connection
+                .partition_handles
+                .write()
+                .remove(&descriptor.range());
+            if let Some(handle) = removed {
+                if Arc::ptr_eq(&handle.descriptor, &descriptor) {
+                    removed_handles.push(handle);
+                } else {
+                    connection
+                        .partition_handles
+                        .write()
+                        .insert(descriptor.range(), handle);
+                }
+            }
+        }
+        drop(removed_handles);
+
+        let remove_if_present = |path: &str| match self.io.remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(LimboError::CompletionError(CompletionError::IOError(
+                std::io::ErrorKind::NotFound,
+                _,
+            ))) => Ok(()),
+            Err(error) => Err(error),
+        };
+        let path = descriptor.path().to_str().ok_or_else(|| {
+            LimboError::InvalidArgument("time partition path is not valid UTF-8".to_string())
+        })?;
+        let retired_path = format!("{path}.retired");
+
+        // Renaming the database file is the durable deletion decision. The
+        // catalog scanner never treats `.retired` files as live partitions, so
+        // a crash after the directory sync cannot resurrect an old checkpoint
+        // even when the old WAL has not yet been removed.
+        remove_if_present(&retired_path)?;
+        match self.io.rename_file(path, &retired_path) {
+            Ok(()) => {}
+            Err(LimboError::CompletionError(CompletionError::IOError(
+                std::io::ErrorKind::NotFound,
+                _,
+            ))) => {}
+            Err(error) => return Err(error),
+        }
+        #[cfg(feature = "test_helper")]
+        self.reach_partition_test_point(crate::partition::PartitionTestPoint::PartitionRenamed)?;
+        let retirement_sync = self.io.sync_parent_directory(
+            path,
+            Completion::new_sync(|_| {}),
+            io::FileSyncType::Fsync,
+        )?;
+        self.io.wait_for_completion(retirement_sync)?;
+        #[cfg(feature = "test_helper")]
+        self.reach_partition_test_point(
+            crate::partition::PartitionTestPoint::PartitionRetirementDurable,
+        )?;
+
+        remove_if_present(&format!("{path}-wal"))?;
+        remove_if_present(&format!("{path}-shm"))?;
+        remove_if_present(&retired_path)?;
+        #[cfg(feature = "test_helper")]
+        self.reach_partition_test_point(
+            crate::partition::PartitionTestPoint::PartitionFilesRemoved,
+        )?;
+        let directory_sync = self.io.sync_parent_directory(
+            path,
+            Completion::new_sync(|_| {}),
+            io::FileSyncType::Fsync,
+        )?;
+        self.io.wait_for_completion(directory_sync)?;
+
+        self.partition_catalog.finish_retire(descriptor.range())?;
+        #[cfg(feature = "test_helper")]
+        self.reach_partition_test_point(
+            crate::partition::PartitionTestPoint::PartitionRetirementFinished,
+        )?;
+        Ok(descriptor.range())
     }
 
     /// check if database is currently in MVCC mode

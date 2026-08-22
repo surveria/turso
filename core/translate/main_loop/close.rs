@@ -571,6 +571,7 @@ pub(super) fn emit_autoindex(
         record_reg,
         unpacked_start: Some(ephemeral_cols_start_reg),
         unpacked_count: Some(num_regs_to_reserve as u32),
+        partition_key_reg: None,
         flags: IdxInsertFlags::new().use_seek(false),
     });
     program.emit_insn(Insn::Next {
