@@ -85,6 +85,40 @@ cargo run -p time-partition-readiness -- --seed 42 soak \
 Use several unrelated seeds. A failure report is intended to be copied into the
 same command unchanged.
 
+The soak configures the engine's native five-second busy timeout on every writer.
+Plain `Busy` never enters an application-level retry loop. Snapshot-invalidating
+conflicts, which cannot continue inside the same transaction, get at most eight
+whole-transaction restarts with a 1–100 ms sleep backoff. Reports include
+`busy_errors`, `transaction_retries`, average and maximum operation latency, and
+the count of operations slower than 10 ms.
+
+## Write-contention diagnostics
+
+`write_contention` runs the recorder's `BEGIN IMMEDIATE` transaction without
+retention or catalog maintenance. This isolates ordinary WAL writer contention
+from time-partition lifecycle work and emits Busy kinds, retry and latency
+distributions, per-worker completion times, CPU use, and context switches.
+
+```bash
+# Model the soak workload's immediate yield-and-retry behavior.
+cargo run -p time-partition-readiness --bin write_contention -- \
+  workload --layout single-file --retry yield --workers 8
+
+# Identical SQL routed to daily files.
+cargo run -p time-partition-readiness --bin write_contention -- \
+  workload --layout partitioned --retry yield --workers 8
+
+# Deterministically hold the writer lock and inspect the built-in busy timeout.
+cargo run -p time-partition-readiness --bin write_contention -- \
+  hold --retry busy-timeout --hold-ms 200 --busy-timeout-ms 1000
+```
+
+Use `--retry backoff` to compare the spin loop with bounded application-level
+sleep, and `--retry custom-handler` to count invocations of Turso's custom busy
+handler. `--cold-partitions` includes daily-file creation in the contended part
+of the workload; by default all active days are materialized before workers are
+released.
+
 ## Long-running campaigns
 
 A campaign runs several fixed seeds sequentially in a detached worker. It

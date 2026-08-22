@@ -50,6 +50,13 @@ bytes = { version = "1.11.1", optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 mimalloc = { workspace = true, optional = true }
+futures-timer.workspace = true
+
+[target.'cfg(all(target_family = "wasm", not(all(target_arch = "wasm32", target_os = "unknown"))))'.dependencies]
+futures-timer.workspace = true
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+futures-timer = { workspace = true, features = ["wasm-bindgen"] }
 
 [[example]]
 name = "sync_example"

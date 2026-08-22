@@ -1774,6 +1774,41 @@ async fn test_busy_timeout_pragma_does_not_wait_on_unrelated_writer() {
     assert_eq!(visible_after_commit, 20);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn test_busy_timeout_lets_executor_release_competing_writer() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("busy-timeout-executor.db");
+    let db = Builder::new_local(db_path.to_str().unwrap())
+        .build()
+        .await
+        .unwrap();
+    let writer = db.connect().unwrap();
+    let contender = db.connect().unwrap();
+
+    writer
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)", ())
+        .await
+        .unwrap();
+    writer.execute("BEGIN IMMEDIATE", ()).await.unwrap();
+    writer.execute("INSERT INTO t VALUES(1)", ()).await.unwrap();
+    contender.busy_timeout(Duration::from_secs(1)).unwrap();
+
+    let started = std::time::Instant::now();
+    let (insert_result, commit_result) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(contender.execute("INSERT INTO t VALUES(2)", ()), async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            writer.execute("COMMIT", ()).await
+        })
+    })
+    .await
+    .expect("busy wait must not block the current-thread executor");
+
+    commit_result.unwrap();
+    insert_result.unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(25));
+    assert_eq!(query_i64(&contender, "SELECT count(*) FROM t").await, 2);
+}
+
 /// Helper: create MVCC-enabled file-backed database with given schema
 async fn setup_mvcc_db(schema: &str) -> (turso::Database, tempfile::TempDir) {
     setup_mvcc_db_with_options(schema).await

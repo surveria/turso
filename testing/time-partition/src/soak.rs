@@ -14,6 +14,10 @@ use crate::db::{
     create_work_directory, query_i64, OpenDatabase, DAY,
 };
 
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const SLOW_OPERATION: Duration = Duration::from_millis(10);
+const MAX_TRANSACTION_RETRIES: usize = 8;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub duration: Duration,
@@ -25,10 +29,14 @@ pub struct Config {
 #[derive(Default)]
 struct Counters {
     operations: AtomicU64,
-    busy_retries: AtomicU64,
+    busy_errors: AtomicU64,
+    transaction_retries: AtomicU64,
     commits: AtomicU64,
     rollbacks: AtomicU64,
     deletions: AtomicU64,
+    total_operation_latency_us: AtomicU64,
+    max_operation_latency_us: AtomicU64,
+    operations_over_10ms: AtomicU64,
 }
 
 pub fn run(seed: u64, config: Config, work_root: &Path) -> Result<serde_json::Value> {
@@ -68,6 +76,7 @@ pub fn run(seed: u64, config: Config, work_root: &Path) -> Result<serde_json::Va
         )?;
 
         let maintenance = database.connect()?;
+        maintenance.set_busy_timeout(BUSY_TIMEOUT);
         assert_recorder_invariants(&maintenance)
             .with_context(|| format!("recorder invariants after soak phase {phase}"))?;
         assert_attempt_audit_alignment(&maintenance)?;
@@ -87,7 +96,7 @@ pub fn run(seed: u64, config: Config, work_root: &Path) -> Result<serde_json::Va
         if phase % 3 == 2 {
             if let Some(start) = last_retired {
                 let id = 8_000_000_000_000_000_i64 + phase as i64;
-                execute_with_retry(
+                execute_with_busy_timeout(
                     &maintenance,
                     &format!(
                         "BEGIN IMMEDIATE;
@@ -126,6 +135,13 @@ pub fn run(seed: u64, config: Config, work_root: &Path) -> Result<serde_json::Va
     let live_detections = query_i64(&connection, "SELECT count(*) FROM detections")?;
     let live_audit = query_i64(&connection, "SELECT count(*) FROM audit")?;
     let live_partitions = connection.time_partitions()?.len();
+    let operations = counters.operations.load(Ordering::Relaxed);
+    let total_operation_latency_us = counters.total_operation_latency_us.load(Ordering::Relaxed);
+    let average_operation_latency_us = if operations == 0 {
+        0
+    } else {
+        total_operation_latency_us / operations
+    };
 
     Ok(json!({
         "seed": seed,
@@ -133,10 +149,15 @@ pub fn run(seed: u64, config: Config, work_root: &Path) -> Result<serde_json::Va
         "elapsed_ms": started.elapsed().as_millis(),
         "workers": config.workers,
         "phases_and_reopens": phase,
-        "operations": counters.operations.load(Ordering::Relaxed),
+        "operations": operations,
         "commits": counters.commits.load(Ordering::Relaxed),
         "intentional_rollbacks": counters.rollbacks.load(Ordering::Relaxed),
-        "busy_retries": counters.busy_retries.load(Ordering::Relaxed),
+        "native_busy_timeout_ms": BUSY_TIMEOUT.as_millis(),
+        "busy_errors": counters.busy_errors.load(Ordering::Relaxed),
+        "transaction_retries": counters.transaction_retries.load(Ordering::Relaxed),
+        "average_operation_latency_us": average_operation_latency_us,
+        "max_operation_latency_us": counters.max_operation_latency_us.load(Ordering::Relaxed),
+        "operations_over_10ms": counters.operations_over_10ms.load(Ordering::Relaxed),
         "retired_days": retired_days,
         "recreated_days": recreated_days,
         "live_partitions": live_partitions,
@@ -164,6 +185,7 @@ fn run_worker_phase(
         let counters = counters.clone();
         workers.push(std::thread::spawn(move || -> Result<()> {
             let connection = database.connect()?;
+            connection.set_busy_timeout(BUSY_TIMEOUT);
             connection.execute("PRAGMA foreign_keys = ON")?;
             let worker_seed = seed
                 ^ phase.rotate_left(17)
@@ -179,7 +201,7 @@ fn run_worker_phase(
                 let ts = day.saturating_mul(DAY) + rng.random_range(0..1_000_000_i64);
                 let detection = id.saturating_mul(2);
                 let confidence = rng.random_range(0..=1_000);
-                execute_with_retry(
+                execute_with_busy_timeout(
                     &connection,
                     &format!(
                         "BEGIN IMMEDIATE;
@@ -205,7 +227,7 @@ fn run_worker_phase(
                     let target = ids[rng.random_range(0..ids.len())];
                     let status = ["coarse", "complete", "error", "timeout"]
                         [rng.random_range(0..4)];
-                    execute_with_retry(
+                    execute_with_busy_timeout(
                         &connection,
                         &format!(
                             "UPDATE analyses
@@ -221,7 +243,7 @@ fn run_worker_phase(
 
                 if operation % 11 == 7 {
                     let target = ids[rng.random_range(0..ids.len())];
-                    execute_with_retry(
+                    execute_with_busy_timeout(
                         &connection,
                         &format!(
                             "BEGIN;
@@ -240,7 +262,7 @@ fn run_worker_phase(
 
                 if operation % 17 == 13 && ids.len() > 3 {
                     let target = ids[rng.random_range(0..ids.len() - 2)];
-                    execute_with_retry(
+                    execute_with_busy_timeout(
                         &connection,
                         &format!("DELETE FROM analyses WHERE id = {target}"),
                         &counters,
@@ -259,27 +281,71 @@ fn run_worker_phase(
     Ok(())
 }
 
-fn execute_with_retry(conn: &Arc<Connection>, sql: &str, counters: &Counters) -> Result<()> {
-    const MAX_RETRIES: usize = 100_000;
-    for _ in 0..MAX_RETRIES {
+fn execute_with_busy_timeout(conn: &Arc<Connection>, sql: &str, counters: &Counters) -> Result<()> {
+    let started = Instant::now();
+    let mut retries = 0;
+    let result = loop {
         match conn.execute(sql) {
-            Ok(()) => {
-                counters.operations.fetch_add(1, Ordering::Relaxed);
-                counters.commits.fetch_add(1, Ordering::Relaxed);
-                return Ok(());
+            Err(error)
+                if requires_transaction_retry(&error) && retries < MAX_TRANSACTION_RETRIES =>
+            {
+                if !conn.get_auto_commit() {
+                    conn.execute("ROLLBACK").with_context(|| {
+                        format!("roll back stale transaction before retrying:\n{sql}")
+                    })?;
+                }
+                let delay = transaction_retry_delay(retries);
+                retries += 1;
+                counters.transaction_retries.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(delay);
             }
-            Err(error) if is_busy(&error) => {
-                counters.busy_retries.fetch_add(1, Ordering::Relaxed);
-                let _ = conn.execute("ROLLBACK");
-                std::thread::yield_now();
-            }
-            Err(error) => {
-                return Err(anyhow::Error::new(error))
-                    .with_context(|| format!("soak SQL failed after Busy retries:\n{sql}"));
-            }
+            result => break result,
+        }
+    };
+    let elapsed = started.elapsed();
+    let elapsed_us = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
+    counters
+        .total_operation_latency_us
+        .fetch_add(elapsed_us, Ordering::Relaxed);
+    counters
+        .max_operation_latency_us
+        .fetch_max(elapsed_us, Ordering::Relaxed);
+    if elapsed >= SLOW_OPERATION {
+        counters
+            .operations_over_10ms
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    match result {
+        Ok(()) => {
+            counters.operations.fetch_add(1, Ordering::Relaxed);
+            counters.commits.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        Err(error) if is_busy(&error) => {
+            counters.busy_errors.fetch_add(1, Ordering::Relaxed);
+            Err(anyhow::Error::new(error)).with_context(|| {
+                format!(
+                    "soak SQL still returned a lock conflict after the native {} ms busy timeout and {retries} bounded transaction retries:\n{sql}",
+                    BUSY_TIMEOUT.as_millis(),
+                )
+            })
+        }
+        Err(error) => {
+            Err(anyhow::Error::new(error)).with_context(|| format!("soak SQL failed:\n{sql}"))
         }
     }
-    anyhow::bail!("exhausted {MAX_RETRIES} Busy retries for: {sql}")
+}
+
+fn requires_transaction_retry(error: &LimboError) -> bool {
+    matches!(
+        error,
+        LimboError::BusySnapshot | LimboError::TableLocked | LimboError::WriteWriteConflict
+    )
+}
+
+fn transaction_retry_delay(retry: usize) -> Duration {
+    Duration::from_millis((1_u64 << retry.min(7)).min(100))
 }
 
 fn is_busy(error: &LimboError) -> bool {
@@ -306,4 +372,58 @@ fn assert_attempt_audit_alignment(conn: &Arc<Connection>) -> Result<()> {
         "{mismatches} live analyses disagree with their trigger audit history"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_snapshot_restarts_the_whole_operation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("stale-snapshot.db");
+        let database = OpenDatabase::open(&path).unwrap();
+        let writer = database.connect().unwrap();
+        let stale = database.connect().unwrap();
+
+        writer
+            .execute("CREATE TABLE test(id INTEGER PRIMARY KEY, value INTEGER)")
+            .unwrap();
+        writer.execute("INSERT INTO test VALUES(1, 0)").unwrap();
+
+        stale.execute("BEGIN").unwrap();
+        assert_eq!(query_i64(&stale, "SELECT value FROM test").unwrap(), 0);
+        writer.execute("UPDATE test SET value = 1").unwrap();
+
+        let counters = Counters::default();
+        stale.set_busy_timeout(BUSY_TIMEOUT);
+        execute_with_busy_timeout(&stale, "UPDATE test SET value = 2", &counters).unwrap();
+
+        assert!(stale.get_auto_commit());
+        assert_eq!(query_i64(&writer, "SELECT value FROM test").unwrap(), 2);
+        assert_eq!(counters.transaction_retries.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.busy_errors.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn transaction_retry_backoff_is_bounded() {
+        let delays = (0..10)
+            .map(transaction_retry_delay)
+            .collect::<Vec<Duration>>();
+        assert_eq!(
+            delays,
+            vec![
+                Duration::from_millis(1),
+                Duration::from_millis(2),
+                Duration::from_millis(4),
+                Duration::from_millis(8),
+                Duration::from_millis(16),
+                Duration::from_millis(32),
+                Duration::from_millis(64),
+                Duration::from_millis(100),
+                Duration::from_millis(100),
+                Duration::from_millis(100),
+            ]
+        );
+    }
 }

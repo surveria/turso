@@ -63,3 +63,9 @@ This project depends on SQLAlchemy, distributed by the SQLAlchemy authors:
 
 * License: licenses/bindings/python/sqlalchemy-mit-license.md (MIT License)
 * Homepage: https://github.com/sqlalchemy/sqlalchemy
+
+This project depends on futures-timer, distributed by the futures-timer authors:
+
+* License: licenses/bindings/rust/futures-timer-apache-license.md (Apache License v2.0)
+* License: licenses/bindings/rust/futures-timer-mit-license.md (MIT License)
+* Homepage: https://github.com/async-rs/futures-timer

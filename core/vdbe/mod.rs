@@ -184,8 +184,9 @@ pub enum StepResult {
     /// other threads' I/O is not starved.
     Yield,
     /// The statement asks the caller to wait for `duration` before stepping again,
-    /// e.g. because a busy handler decided to retry after a delay. Callers that don't
-    /// track time may treat this exactly like `IO`: drive the event loop and step again.
+    /// e.g. because a busy handler decided to retry after a delay. Blocking callers must
+    /// sleep for the requested duration. Async callers must arrange a timer that wakes
+    /// their task after the duration; stepping immediately can create a hot loop.
     Sleep {
         duration: std::time::Duration,
     },

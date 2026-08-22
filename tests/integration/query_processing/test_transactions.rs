@@ -1,8 +1,13 @@
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::task::{Wake, Waker};
 use std::time::Duration;
 
 use tempfile::TempDir;
-use turso_core::{Connection, LimboError, Result, Statement, StepResult, Value};
+use turso_core::{
+    Clock, Connection, Database, File, LimboError, MonotonicInstant, OpenFlags, PlatformIO, Result,
+    SqliteDialect, Statement, StepResult, Value, WallClockInstant, IO,
+};
 
 use crate::common::{assert_checkpoint_preserves_content, ExecRows, TempDatabase};
 
@@ -69,12 +74,35 @@ fn test_busy_wait_returns_sleep_step_result(tmp_db: TempDatabase) {
         .prepare("INSERT INTO test (id, value) VALUES (2, 'second')")
         .unwrap();
 
+    struct WakeCounter(AtomicUsize);
+
+    impl Wake for WakeCounter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let wake_counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+    let waker = Waker::from(wake_counter.clone());
+
     // Drive the statement into the lock conflict: the busy handler asks for a
     // retry, so step() must report Sleep instead of Busy.
     let first_delay = loop {
-        match stmt.step().unwrap() {
+        wake_counter.0.store(0, Ordering::Relaxed);
+        match stmt.step_with_waker(&waker).unwrap() {
             StepResult::IO | StepResult::Yield => tmp_db.io.step().unwrap(),
-            StepResult::Sleep { duration } => break duration,
+            StepResult::Sleep { duration } => {
+                assert_eq!(
+                    wake_counter.0.load(Ordering::Relaxed),
+                    0,
+                    "Sleep must be woken by a timer, not immediately by Statement::step"
+                );
+                break duration;
+            }
             result => panic!("expected Sleep while the write lock is held, got {result:?}"),
         }
     };
@@ -109,6 +137,81 @@ fn test_busy_wait_returns_sleep_step_result(tmp_db: TempDatabase) {
 
     let rows: Vec<(i64,)> = conn2.exec_rows("SELECT COUNT(*) FROM test");
     assert_eq!(rows, vec![(2,)]);
+}
+
+struct SleepProbeIo {
+    inner: PlatformIO,
+    sleep_calls: AtomicUsize,
+    first_sleep: Mutex<Option<mpsc::Sender<()>>>,
+}
+
+impl Clock for SleepProbeIo {
+    fn current_time_monotonic(&self) -> MonotonicInstant {
+        self.inner.current_time_monotonic()
+    }
+
+    fn current_time_wall_clock(&self) -> WallClockInstant {
+        self.inner.current_time_wall_clock()
+    }
+}
+
+impl IO for SleepProbeIo {
+    fn open_file(&self, path: &str, flags: OpenFlags, direct: bool) -> Result<Arc<dyn File>> {
+        self.inner.open_file(path, flags, direct)
+    }
+
+    fn remove_file(&self, path: &str) -> Result<()> {
+        self.inner.remove_file(path)
+    }
+
+    fn step(&self) -> Result<()> {
+        self.inner.step()
+    }
+
+    fn sleep(&self, duration: Duration) {
+        self.sleep_calls.fetch_add(1, Ordering::Relaxed);
+        if let Some(first_sleep) = self.first_sleep.lock().unwrap().take() {
+            let _ = first_sleep.send(());
+        }
+        self.inner.sleep(duration);
+    }
+}
+
+#[test]
+fn test_blocking_execute_sleeps_while_waiting_for_writer() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("busy-wait.db");
+    let (first_sleep_tx, first_sleep_rx) = mpsc::channel();
+    let io = Arc::new(SleepProbeIo {
+        inner: PlatformIO::new().unwrap(),
+        sleep_calls: AtomicUsize::new(0),
+        first_sleep: Mutex::new(Some(first_sleep_tx)),
+    });
+    let database =
+        Database::open_file(io.clone(), path.to_str().unwrap(), Arc::new(SqliteDialect)).unwrap();
+    let writer = database.connect().unwrap();
+    let contender = database.connect().unwrap();
+
+    writer
+        .execute("CREATE TABLE test (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    writer.execute("BEGIN IMMEDIATE").unwrap();
+    writer.execute("INSERT INTO test VALUES (1)").unwrap();
+
+    contender.set_busy_timeout(Duration::from_secs(5));
+    let contender_thread =
+        std::thread::spawn(move || contender.execute("INSERT INTO test VALUES (2)"));
+
+    let observed_sleep = first_sleep_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+    writer.execute("COMMIT").unwrap();
+    let contender_result = contender_thread.join().expect("contender must not panic");
+
+    assert!(
+        observed_sleep,
+        "blocking execute must call IO::sleep instead of spinning on IO::step"
+    );
+    contender_result.unwrap();
+    assert!(io.sleep_calls.load(Ordering::Relaxed) > 0);
 }
 
 // Test a scenario where a deferred transaction cannot restart due to prior reads:

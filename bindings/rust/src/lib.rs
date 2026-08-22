@@ -55,6 +55,7 @@ pub use params::IntoParams;
 
 use std::fmt::Debug;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::task::Poll;
@@ -362,6 +363,7 @@ pub struct Statement {
 
 struct Execute {
     stmt: Statement,
+    sleep: Option<futures_timer::Delay>,
 }
 
 assert_send_sync!(Execute);
@@ -370,12 +372,13 @@ impl Future for Execute {
     type Output = Result<u64>;
 
     fn poll(
-        self: std::pin::Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
-        match self.stmt.step(None, cx)? {
+        let this = self.get_mut();
+        match this.stmt.step(None, cx, &mut this.sleep)? {
             Poll::Ready(_) => {
-                let n_change = self.stmt.inner.lock().unwrap().n_change();
+                let n_change = this.stmt.inner.lock().unwrap().n_change();
                 Poll::Ready(Ok(n_change as u64))
             }
             Poll::Pending => Poll::Pending,
@@ -388,7 +391,15 @@ impl Statement {
         &self,
         columns: Option<usize>,
         cx: &mut std::task::Context<'_>,
+        sleep: &mut Option<futures_timer::Delay>,
     ) -> Poll<Result<Option<Row>>> {
+        if let Some(delay) = sleep.as_mut() {
+            if Pin::new(delay).poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            *sleep = None;
+        }
+
         let mut stmt = self.inner.lock().unwrap();
         match stmt.step(Some(cx.waker()))? {
             turso_sdk_kit::rsapi::TursoStatusCode::Row => {
@@ -407,6 +418,16 @@ impl Statement {
             }
             turso_sdk_kit::rsapi::TursoStatusCode::Done => Poll::Ready(Ok(None)),
             turso_sdk_kit::rsapi::TursoStatusCode::Io => {
+                if let Some(duration) = stmt.take_sleep_duration() {
+                    drop(stmt);
+                    let mut delay = futures_timer::Delay::new(duration);
+                    if Pin::new(&mut delay).poll(cx).is_pending() {
+                        *sleep = Some(delay);
+                    } else {
+                        cx.waker().wake_by_ref();
+                    }
+                    return Poll::Pending;
+                }
                 stmt.run_io()?;
                 if let Some(extra_io) = &self.conn.extra_io {
                     extra_io(cx.waker().clone())?;
@@ -463,7 +484,10 @@ impl Statement {
             }
         }
 
-        let execute = Execute { stmt: self.clone() };
+        let execute = Execute {
+            stmt: self.clone(),
+            sleep: None,
+        };
         execute.await
     }
 
