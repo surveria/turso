@@ -1,9 +1,9 @@
 # Native time-partition readiness harness
 
 This directory contains opt-in checks for recorder workloads that store one
-logical database in a main file plus UTC-day files. It is deliberately not a
-per-PR CI job: the normal integration tests stay fast, while this harness can
-run for an hour or longer on the filesystem used by a recorder.
+logical database in a main file plus physical time-range files. It is
+deliberately not a per-PR CI job: the normal integration tests stay fast, while
+this harness can run for an hour or longer on the filesystem used by a recorder.
 
 The harness is a workspace member so `cargo check --workspace` still compiles
 it. Its Rust unit tests cover only the quick progress and campaign control
@@ -16,6 +16,8 @@ code; ordinary `cargo test` commands never start a workload profile.
   `PARTITION BY (ts)`. It compares error classes, full logical table contents
   after every operation, and rotating joins, aggregates, correlated subqueries,
   CTEs, windows, collations, expression indexes, BLOB and string functions.
+  During the run it rotates the write interval through one day, one hour,
+  15 minutes, and one minute without rewriting old files.
   The generated writes include insert, update, timestamp moves, delete, upsert,
   replace, `RETURNING`, foreign keys, triggers, explicit transactions, nested
   savepoints, rollback, and constraint failures.
@@ -197,9 +199,12 @@ mathematical proof and does not remove the deployment limits below.
 ## Scope and limits
 
 - Native time partitions currently require a Unix host filesystem, WAL mode,
-  and one `Database` instance in one process. The harness does not qualify
-  multiprocess access, MVCC, encryption, custom index methods, or
-  `WITHOUT ROWID` partitioned tables.
+  and one `Database` instance in one process. Built-in page encryption is
+  supported by the engine and covered by focused integration tests, but this
+  long-running harness still uses plaintext files so stock SQLite can perform
+  its independent physical integrity checks. The harness does not qualify
+  multiprocess access, MVCC, custom index methods, or `WITHOUT ROWID`
+  partitioned tables.
 - `SIGKILL` proves process-crash recovery. It cannot emulate loss of volatile
   device caches. Power-loss durability still depends on the filesystem/device
   honoring file and directory `fsync`; qualify the real storage stack with a

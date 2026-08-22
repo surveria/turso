@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 const DEFAULT_SEED: u64 = 0x5eed_d41f_f11e_2026;
 
 #[derive(Debug, Parser)]
-#[command(about = "Native daily-partition production-readiness harness")]
+#[command(about = "Native time-partition production-readiness harness")]
 struct Cli {
     /// Deterministic seed printed in every report and reproduction command.
     #[arg(long, global = true, default_value_t = DEFAULT_SEED)]

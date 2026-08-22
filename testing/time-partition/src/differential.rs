@@ -12,6 +12,14 @@ use crate::db::{
     create_work_directory, logical_snapshot, OpenDatabase, DAY,
 };
 
+const INTERVALS: [i64; 4] = [
+    DAY,
+    60 * 60 * 1_000_000,
+    15 * 60 * 1_000_000,
+    60 * 1_000_000,
+];
+const INTERVAL_CHANGE_STEPS: u64 = 97;
+
 pub fn run(seed: u64, steps: u64, work_root: &Path) -> Result<serde_json::Value> {
     let directory = create_work_directory(work_root, "differential")?;
     let reference_path = directory.path().join("single-file.db");
@@ -27,7 +35,17 @@ pub fn run(seed: u64, steps: u64, work_root: &Path) -> Result<serde_json::Value>
     let mut generator = Generator::default();
     let mut recent = VecDeque::with_capacity(20);
     let mut expected_errors = 0_u64;
+    let mut interval_changes = 0_u64;
     for step in 0..steps {
+        if step != 0 && step % INTERVAL_CHANGE_STEPS == 0 {
+            interval_changes += 1;
+            let interval = INTERVALS[interval_changes as usize % INTERVALS.len()];
+            partitioned
+                .set_time_partition_interval_micros(interval)
+                .with_context(|| {
+                    format!("change time-partition interval to {interval} at step {step}")
+                })?;
+        }
         let operation = generator.next(&mut rng);
         if recent.len() == 20 {
             recent.pop_front();
@@ -91,7 +109,8 @@ pub fn run(seed: u64, steps: u64, work_root: &Path) -> Result<serde_json::Value>
         "seed": seed,
         "steps": steps,
         "matched_expected_errors": expected_errors,
-        "daily_partitions": partition_count,
+        "time_partitions": partition_count,
+        "time_partition_interval_changes": interval_changes,
         "reference_physical_files_checked": reference_files,
         "partitioned_physical_files_checked": partitioned_files,
         "reproduce": format!(
