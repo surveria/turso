@@ -9,9 +9,23 @@ use serde_json::json;
 use turso_core::{PartitionTestHook, PartitionTestPoint};
 
 use crate::db::{
-    assert_physical_integrity, create_recorder_schema, partition_directory, query_i64,
-    OpenDatabase, DAY,
+    assert_physical_integrity, assert_physical_integrity_in, create_recorder_schema,
+    partition_directory, query_i64, OpenDatabase, DAY,
 };
+
+const COMMIT_PATH_TEMPLATE: &str = "{date}/plugin-crash/data{range_suffix}.db";
+
+fn commit_partition_root(database_path: &Path) -> PathBuf {
+    database_path.with_extension("ranges")
+}
+
+fn open_commit_database(database_path: &Path) -> Result<OpenDatabase> {
+    OpenDatabase::open_with_partition_paths(
+        database_path,
+        &commit_partition_root(database_path),
+        COMMIT_PATH_TEMPLATE,
+    )
+}
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum ChildKind {
@@ -56,7 +70,7 @@ pub fn run(iterations: u32, work_root: &Path) -> Result<serde_json::Value> {
         "group_commit_boundaries": commit_cases.len(),
         "retirement_boundaries": retirement_cases.len(),
         "commit_participants": 4,
-        "note": "SIGKILL validates process-crash recovery; filesystem power-loss durability still requires the documented storage contract"
+        "note": "SIGKILL validates process-crash recovery, including configured nested partition paths; filesystem power-loss durability still requires the documented storage contract"
     }))
 }
 
@@ -149,13 +163,13 @@ fn run_commit_case(case: CrashCase, work_root: &Path) -> Result<()> {
     let directory = crate::db::create_work_directory(work_root, "crash-commit")?;
     let database_path = directory.path().join("commit.db");
     {
-        let database = OpenDatabase::open(&database_path)?;
+        let database = open_commit_database(&database_path)?;
         let connection = database.connect()?;
         create_recorder_schema(&connection, true)?;
     }
 
     kill_at_point(ChildKind::Commit, &database_path, case)?;
-    let database = OpenDatabase::open(&database_path)
+    let database = open_commit_database(&database_path)
         .with_context(|| format!("recover after crash at {}", case.point))?;
     let connection = database.connect()?;
     connection.execute("PRAGMA foreign_keys = ON")?;
@@ -186,7 +200,7 @@ fn run_commit_case(case: CrashCase, work_root: &Path) -> Result<()> {
     );
     drop(connection);
     drop(database);
-    assert_physical_integrity(&database_path)?;
+    assert_physical_integrity_in(&database_path, &commit_partition_root(&database_path))?;
     Ok(())
 }
 
@@ -351,7 +365,10 @@ pub fn run_child(
     point: &str,
     participant: Option<usize>,
 ) -> Result<()> {
-    let database = OpenDatabase::open(database_path)?;
+    let database = match kind {
+        ChildKind::Commit => open_commit_database(database_path)?,
+        ChildKind::Retire => OpenDatabase::open(database_path)?,
+    };
     database
         .database
         .set_partition_test_hook(Some(Arc::new(BlockingHook {

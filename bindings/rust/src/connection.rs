@@ -223,6 +223,22 @@ impl Connection {
             .time_partition_interval_micros())
     }
 
+    pub fn configure_time_partition_paths(
+        &self,
+        directory: impl Into<std::path::PathBuf>,
+        path_template: &str,
+    ) -> Result<()> {
+        self.get_inner_connection()?
+            .configure_time_partition_paths(directory, path_template)
+            .map_err(Error::from)
+    }
+
+    pub fn time_partition_path_configuration(&self) -> Result<(std::path::PathBuf, String)> {
+        Ok(self
+            .get_inner_connection()?
+            .time_partition_path_configuration())
+    }
+
     pub fn time_partitions(&self) -> Result<Vec<turso_core::PartitionRange>> {
         self.get_inner_connection()?
             .time_partitions()

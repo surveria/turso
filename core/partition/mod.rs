@@ -28,8 +28,8 @@ use crate::{Database, Statement};
 use crate::{LimboError, Result};
 use chrono::{DateTime, Utc};
 use rustc_hash::FxHashMap as HashMap;
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
 use turso_parser::ast::{Cmd, Stmt};
 use turso_parser::parser::Parser;
 
@@ -38,6 +38,9 @@ pub const DAY_MICROS: i64 = 86_400_000_000;
 
 pub(crate) const PARTITION_METADATA_TABLE: &str = "turso_time_partition_metadata";
 const PARTITION_FORMAT_VERSION: i64 = 1;
+pub(crate) const DEFAULT_PARTITION_PATH_TEMPLATE: &str = "{partition}";
+const PARTITION_SIDECAR_SUFFIX: &str = ".tpartition";
+const PARTITION_SIDECAR_MAGIC: &str = "TURSO_TIME_PARTITION_V1";
 
 const PARTITION_ACCESS_WRITER: usize = 1usize << (usize::BITS - 1);
 
@@ -138,6 +141,29 @@ impl Drop for PartitionAccessGuard {
 struct TimePartitionConfig {
     directory: PathBuf,
     interval_micros: i64,
+    path_template: PartitionPathTemplate,
+}
+
+/// Immutable path policy used before the partition catalog has scanned disk.
+/// Commit recovery must prove every participant path against this policy before
+/// it opens a WAL for writing.
+#[derive(Clone, Debug)]
+pub(crate) struct PartitionRecoveryPaths {
+    config: TimePartitionConfig,
+}
+
+impl PartitionRecoveryPaths {
+    pub(crate) fn wal_path_for_range(&self, range: PartitionRange) -> Result<PathBuf> {
+        Ok(append_path_suffix(
+            &self.config.path_for_range(range)?,
+            "-wal",
+        ))
+    }
+
+    pub(crate) fn is_legacy_default_for(&self, database_path: &str) -> bool {
+        self.config.directory == PathBuf::from(format!("{database_path}.partitions"))
+            && self.config.path_template.source == DEFAULT_PARTITION_PATH_TEMPLATE
+    }
 }
 
 impl TimePartitionConfig {
@@ -146,6 +172,8 @@ impl TimePartitionConfig {
         Self {
             directory: directory.into(),
             interval_micros: DAY_MICROS,
+            path_template: PartitionPathTemplate::new(DEFAULT_PARTITION_PATH_TEMPLATE)
+                .expect("default partition path template must be valid"),
         }
     }
 
@@ -160,6 +188,7 @@ impl TimePartitionConfig {
                 "time partition directory must not be empty".to_string(),
             ));
         }
+        self.path_template.validate()?;
         Ok(())
     }
 
@@ -186,8 +215,225 @@ impl TimePartitionConfig {
     }
 
     fn path_for_range(&self, range: PartitionRange) -> Result<PathBuf> {
-        Ok(self.directory.join(partition_database_file_name(range)?))
+        Ok(self.directory.join(self.path_template.render(range)?))
     }
+}
+
+/// Relative path mask used for one physical time-range database.
+///
+/// `{date}` is the UTC date at the start of the range. `{range_suffix}` is
+/// empty for an aligned UTC day and contains exact boundaries for every other
+/// range. Thus `{date}/camera-17/data{range_suffix}.db` produces a friendly
+/// daily path while remaining safe if the interval later changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PartitionPathTemplate {
+    source: String,
+}
+
+impl PartitionPathTemplate {
+    fn new(source: impl Into<String>) -> Result<Self> {
+        let template = Self {
+            source: source.into(),
+        };
+        template.validate()?;
+        Ok(template)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.source.is_empty() {
+            return Err(LimboError::InvalidArgument(
+                "time partition path template must not be empty".to_string(),
+            ));
+        }
+        let allowed = [
+            "{partition}",
+            "{date}",
+            "{year}",
+            "{month}",
+            "{day}",
+            "{hour}",
+            "{minute}",
+            "{second}",
+            "{range_start}",
+            "{range_end}",
+            "{range_suffix}",
+        ];
+        let mut rest = self.source.as_str();
+        while let Some(next_brace) = rest.find(['{', '}']) {
+            if rest.as_bytes()[next_brace] == b'}' {
+                return Err(LimboError::InvalidArgument(format!(
+                    "time partition path template '{}' has an unmatched closing brace",
+                    self.source
+                )));
+            }
+            let after_open = &rest[next_brace..];
+            let Some(close) = after_open.find('}') else {
+                return Err(LimboError::InvalidArgument(format!(
+                    "time partition path template '{}' has an unclosed placeholder",
+                    self.source
+                )));
+            };
+            let placeholder = &after_open[..=close];
+            if !allowed.contains(&placeholder) {
+                return Err(LimboError::InvalidArgument(format!(
+                    "unknown time partition path placeholder '{placeholder}'"
+                )));
+            }
+            rest = &after_open[close + 1..];
+        }
+
+        let exact_boundaries =
+            self.source.contains("{range_start}") && self.source.contains("{range_end}");
+        let friendly_unique = self.source.contains("{range_suffix}")
+            && (self.source.contains("{date}")
+                || (self.source.contains("{year}")
+                    && self.source.contains("{month}")
+                    && self.source.contains("{day}")));
+        if !self.source.contains("{partition}") && !exact_boundaries && !friendly_unique {
+            return Err(LimboError::InvalidArgument(
+                "time partition path template must contain {partition}, both {range_start} and {range_end}, or a UTC date plus {range_suffix} so interval changes cannot reuse a path"
+                    .to_string(),
+            ));
+        }
+
+        for range in [
+            PartitionRange {
+                start: 0,
+                end: DAY_MICROS,
+            },
+            PartitionRange {
+                start: 0,
+                end: 3_600_000_000,
+            },
+        ] {
+            let rendered = self.render_unchecked(range)?;
+            validate_relative_partition_path(&rendered)?;
+        }
+        Ok(())
+    }
+
+    fn render(&self, range: PartitionRange) -> Result<PathBuf> {
+        range.validate()?;
+        let rendered = self.render_unchecked(range)?;
+        validate_relative_partition_path(&rendered)?;
+        Ok(rendered)
+    }
+
+    /// Fast lexical filter used before reading sidecars in a shared root. It
+    /// deliberately accepts more paths than `render`, then exact range
+    /// rendering narrows the result after the sidecar has been parsed.
+    fn could_render_path(&self, path: &Path) -> bool {
+        let template_components = Path::new(&self.source).components().collect::<Vec<_>>();
+        let path_components = path.components().collect::<Vec<_>>();
+        template_components.len() == path_components.len()
+            && template_components
+                .iter()
+                .zip(path_components)
+                .all(|(template, candidate)| match (template, candidate) {
+                    (Component::Normal(template), Component::Normal(candidate)) => template
+                        .to_str()
+                        .zip(candidate.to_str())
+                        .is_some_and(|(template, candidate)| {
+                            path_component_matches_template(template, candidate)
+                        }),
+                    _ => false,
+                })
+    }
+
+    fn render_unchecked(&self, range: PartitionRange) -> Result<PathBuf> {
+        let is_utc_day = range.end.checked_sub(range.start) == Some(DAY_MICROS)
+            && range.start.rem_euclid(DAY_MICROS) == 0;
+        let range_suffix = if is_utc_day {
+            String::new()
+        } else {
+            format!("-segment-{}_{}", range.start, range.end)
+        };
+        let partition = partition_database_file_name(range)?;
+        let mut rendered = self.source.clone();
+        for (placeholder, value) in [
+            ("{partition}", partition),
+            ("{range_start}", range.start.to_string()),
+            ("{range_end}", range.end.to_string()),
+            ("{range_suffix}", range_suffix),
+        ] {
+            rendered = rendered.replace(placeholder, &value);
+        }
+        let calendar_placeholders = [
+            "{date}", "{year}", "{month}", "{day}", "{hour}", "{minute}", "{second}",
+        ];
+        if calendar_placeholders
+            .iter()
+            .any(|placeholder| rendered.contains(placeholder))
+        {
+            let seconds = range.start.div_euclid(1_000_000);
+            let micros = range.start.rem_euclid(1_000_000) as u32;
+            let start =
+                DateTime::<Utc>::from_timestamp(seconds, micros * 1_000).ok_or_else(|| {
+                    LimboError::InvalidArgument(format!(
+                        "time partition range start {} cannot be formatted as a UTC date",
+                        range.start
+                    ))
+                })?;
+            for (placeholder, value) in [
+                ("{date}", start.format("%Y-%m-%d").to_string()),
+                ("{year}", start.format("%Y").to_string()),
+                ("{month}", start.format("%m").to_string()),
+                ("{day}", start.format("%d").to_string()),
+                ("{hour}", start.format("%H").to_string()),
+                ("{minute}", start.format("%M").to_string()),
+                ("{second}", start.format("%S").to_string()),
+            ] {
+                rendered = rendered.replace(placeholder, &value);
+            }
+        }
+        Ok(PathBuf::from(rendered))
+    }
+}
+
+fn path_component_matches_template(template: &str, candidate: &str) -> bool {
+    let Some(first_open) = template.find('{') else {
+        return template == candidate;
+    };
+    if !candidate.starts_with(&template[..first_open]) {
+        return false;
+    }
+
+    let mut candidate_cursor = first_open;
+    let mut rest = &template[first_open..];
+    loop {
+        let Some(close) = rest.find('}') else {
+            return false;
+        };
+        rest = &rest[close + 1..];
+        let Some(next_open) = rest.find('{') else {
+            return candidate[candidate_cursor..].ends_with(rest);
+        };
+        let literal = &rest[..next_open];
+        let Some(found) = candidate[candidate_cursor..].find(literal) else {
+            return false;
+        };
+        candidate_cursor += found + literal.len();
+        rest = &rest[next_open..];
+    }
+}
+
+fn validate_relative_partition_path(path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty() || path.is_absolute() {
+        return Err(LimboError::InvalidArgument(format!(
+            "time partition path '{}' must be a non-empty relative path",
+            path.display()
+        )));
+    }
+    if !path
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return Err(LimboError::InvalidArgument(format!(
+            "time partition path '{}' must not contain '.', '..', a root, or a platform prefix",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Half-open timestamp range represented by one physical database file.
@@ -459,6 +705,125 @@ pub(crate) fn metadata_schema_sql(logical_database: &str, range: PartitionRange)
     )
 }
 
+pub(crate) fn partition_sidecar_path(database_path: &Path) -> PathBuf {
+    let mut path = database_path.as_os_str().to_os_string();
+    path.push(PARTITION_SIDECAR_SUFFIX);
+    PathBuf::from(path)
+}
+
+pub(crate) fn partition_sidecar_bytes(range: PartitionRange) -> Vec<u8> {
+    format!(
+        "{PARTITION_SIDECAR_MAGIC}\n{}\n{}\n",
+        range.start, range.end
+    )
+    .into_bytes()
+}
+
+fn parse_partition_sidecar(bytes: &[u8]) -> Option<PartitionRange> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != PARTITION_SIDECAR_MAGIC {
+        return None;
+    }
+    let range = PartitionRange {
+        start: lines.next()?.parse().ok()?,
+        end: lines.next()?.parse().ok()?,
+    };
+    if lines.next().is_some()
+        || range.start >= range.end
+        || partition_sidecar_bytes(range).as_slice() != bytes
+    {
+        return None;
+    }
+    Some(range)
+}
+
+fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut output = path.as_os_str().to_os_string();
+    output.push(suffix);
+    PathBuf::from(output)
+}
+
+#[cfg(feature = "fs")]
+fn insert_discovered_partition(
+    discovered: &mut BTreeMap<PartitionRange, (PathBuf, bool)>,
+    range: PartitionRange,
+    path: PathBuf,
+    has_sidecar: bool,
+) -> Result<()> {
+    if let Some((existing, existing_has_sidecar)) = discovered.get_mut(&range) {
+        if *existing == path {
+            *existing_has_sidecar |= has_sidecar;
+            return Ok(());
+        }
+        return Err(LimboError::Corrupt(format!(
+            "time partition range [{}, {}) is represented by both '{}' and '{}'",
+            range.start,
+            range.end,
+            existing.display(),
+            path.display()
+        )));
+    }
+    discovered.insert(range, (path, has_sidecar));
+    Ok(())
+}
+
+#[cfg(feature = "fs")]
+fn remove_file_if_present_blocking(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(crate::error::io_error(error, "remove time partition file")),
+    }
+}
+
+#[cfg(feature = "fs")]
+pub(crate) fn remove_file_family_blocking(path: &Path) -> Result<()> {
+    remove_file_if_present_blocking(path)?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let Some(base_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(());
+    };
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(crate::error::io_error(
+                error,
+                "read time partition file chunk directory",
+            ))
+        }
+    };
+    let prefix = format!("{base_name}.");
+    let mut chunks = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            crate::error::io_error(error, "read time partition file chunk entry")
+        })?;
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Some(suffix) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if suffix.len() < 3 || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(index) = suffix.parse::<usize>() else {
+            continue;
+        };
+        if index == 0 || index > 999_999 || format!("{index:03}") != suffix {
+            continue;
+        }
+        chunks.push((index, entry.path()));
+    }
+    chunks.sort_by_key(|(index, _)| std::cmp::Reverse(*index));
+    for (_, chunk) in chunks {
+        remove_file_if_present_blocking(&chunk)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum PartitionLifecycle {
@@ -477,16 +842,23 @@ pub(crate) struct PartitionDescriptor {
     /// A concurrent directory scan must not mistake that short window for an
     /// external deletion.
     materialized: AtomicBool,
+    sidecar_materialized: AtomicBool,
 }
 
 impl PartitionDescriptor {
-    fn new(range: PartitionRange, path: PathBuf, materialized: bool) -> Self {
+    fn new(
+        range: PartitionRange,
+        path: PathBuf,
+        materialized: bool,
+        sidecar_materialized: bool,
+    ) -> Self {
         Self {
             range,
             path,
             lifecycle: AtomicU8::new(PartitionLifecycle::Active as u8),
             leases: AtomicUsize::new(0),
             materialized: AtomicBool::new(materialized),
+            sidecar_materialized: AtomicBool::new(sidecar_materialized),
         }
     }
 
@@ -508,6 +880,14 @@ impl PartitionDescriptor {
 
     pub(crate) fn mark_materialized(&self) {
         self.materialized.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn mark_sidecar_materialized(&self) {
+        self.sidecar_materialized.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn has_sidecar(&self) -> bool {
+        self.sidecar_materialized.load(Ordering::Acquire)
     }
 
     fn was_materialized(&self) -> bool {
@@ -584,8 +964,10 @@ impl std::fmt::Debug for PartitionHandle {
 pub(crate) enum PartitionOpenState {
     #[default]
     Start,
-    SyncDirectory {
-        completion: crate::Completion,
+    SyncDirectories {
+        paths: Vec<String>,
+        index: usize,
+        completion: Option<crate::Completion>,
     },
     OpenDatabase {
         descriptor: Arc<PartitionDescriptor>,
@@ -623,7 +1005,58 @@ pub(crate) enum PartitionOpenState {
         statement_index: usize,
         statement: Option<Box<Statement>>,
     },
+    PublishSidecar {
+        descriptor: Arc<PartitionDescriptor>,
+        schema_generation: u64,
+        connection: Arc<Connection>,
+        pager: Arc<Pager>,
+        publish: Box<PartitionSidecarPublish>,
+    },
     Done,
+}
+
+#[cfg(feature = "fs")]
+pub(crate) struct PartitionSidecarPublish {
+    pub(crate) path: String,
+    pub(crate) temporary_path: String,
+    pub(crate) buffer: Arc<crate::Buffer>,
+    pub(crate) file: Option<Arc<dyn crate::File>>,
+    pub(crate) phase: PartitionSidecarPublishPhase,
+}
+
+#[cfg(feature = "fs")]
+#[derive(Default)]
+pub(crate) enum PartitionSidecarPublishPhase {
+    #[default]
+    Start,
+    Truncating(crate::Completion),
+    Writing(crate::Completion),
+    Syncing(crate::Completion),
+    Renaming,
+    Renamed,
+    SyncingDirectory(crate::Completion),
+    Done,
+}
+
+#[cfg(feature = "fs")]
+impl PartitionSidecarPublish {
+    pub(crate) fn new(descriptor: &PartitionDescriptor) -> Result<Self> {
+        let path = partition_sidecar_path(descriptor.path());
+        let path = path.to_str().ok_or_else(|| {
+            LimboError::InvalidArgument(
+                "time partition sidecar path is not valid UTF-8".to_string(),
+            )
+        })?;
+        Ok(Self {
+            path: path.to_string(),
+            temporary_path: format!("{path}.tmp"),
+            buffer: Arc::new(crate::Buffer::new(partition_sidecar_bytes(
+                descriptor.range(),
+            ))),
+            file: None,
+            phase: PartitionSidecarPublishPhase::Start,
+        })
+    }
 }
 
 #[cfg(not(feature = "fs"))]
@@ -648,6 +1081,7 @@ impl Drop for PartitionLease {
 
 struct CatalogState {
     config: TimePartitionConfig,
+    paths_explicitly_configured: bool,
     tables: HashMap<String, PartitionedTable>,
     partitions: BTreeMap<PartitionRange, Arc<PartitionDescriptor>>,
 }
@@ -687,6 +1121,7 @@ impl PartitionCatalog {
         Ok(Self {
             state: RwLock::new(CatalogState {
                 config,
+                paths_explicitly_configured: false,
                 tables: HashMap::default(),
                 partitions: BTreeMap::new(),
             }),
@@ -755,6 +1190,53 @@ impl PartitionCatalog {
         drop(state);
         self.generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
+    }
+
+    pub(crate) fn configure_paths(
+        &self,
+        directory: impl Into<PathBuf>,
+        path_template: &str,
+    ) -> Result<()> {
+        let mut state = self.state.write();
+        let mut config = state.config.clone();
+        config.directory = directory.into();
+        config.path_template = PartitionPathTemplate::new(path_template)?;
+        config.validate()?;
+        if state.config == config {
+            state.paths_explicitly_configured = true;
+            return Ok(());
+        }
+        if state.paths_explicitly_configured {
+            return Err(LimboError::InvalidArgument(
+                "time partition directory and path template are already configured for this database"
+                    .to_string(),
+            ));
+        }
+        if !state.partitions.is_empty() {
+            return Err(LimboError::InvalidArgument(
+                "time partition directory and path template must be configured before any range file is loaded"
+                    .to_string(),
+            ));
+        }
+        state.config = config;
+        state.paths_explicitly_configured = true;
+        drop(state);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    pub(crate) fn path_configuration(&self) -> (PathBuf, String) {
+        let state = self.state.read();
+        (
+            state.config.directory.clone(),
+            state.config.path_template.source.clone(),
+        )
+    }
+
+    pub(crate) fn recovery_paths(&self) -> PartitionRecoveryPaths {
+        PartitionRecoveryPaths {
+            config: self.state.read().config.clone(),
+        }
     }
 
     /// Return whether a user-supplied database path resolves inside the
@@ -924,77 +1406,184 @@ impl PartitionCatalog {
         if !self.has_partitioned_tables() {
             return Ok(());
         }
-        let directory = self.state.read().config.directory.clone();
-        let entries = match std::fs::read_dir(&directory) {
-            Ok(entries) => Some(entries),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(crate::error::io_error(
-                    error,
-                    "read time partition directory",
-                ))
-            }
-        };
-        let mut discovered = BTreeMap::new();
+        let config = self.state.read().config.clone();
+        let directory = config.directory.clone();
+        let mut discovered: BTreeMap<PartitionRange, (PathBuf, bool)> = BTreeMap::new();
         let mut retired_files = Vec::new();
-        for entry in entries.into_iter().flatten() {
-            let entry = entry.map_err(|error| {
-                crate::error::io_error(error, "read time partition directory entry")
-            })?;
-            let file_name = entry.file_name();
-            let Some(file_name) = file_name.to_str() else {
-                continue;
-            };
-            if let Some(active_name) = file_name.strip_suffix(".retired") {
-                if parse_partition_database_file_name(active_name).is_some() {
-                    retired_files.push((entry.path(), directory.join(active_name)));
+        let mut orphaned_sidecars = Vec::new();
+        let allow_legacy_root_files =
+            config.path_template.source == DEFAULT_PARTITION_PATH_TEMPLATE;
+        let mut directories = vec![(directory.clone(), true)];
+        while let Some((scan_directory, is_root)) = directories.pop() {
+            let entries = match std::fs::read_dir(&scan_directory) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(crate::error::io_error(
+                        error,
+                        "read time partition directory",
+                    ))
                 }
-                continue;
-            }
-            let Some(range) = parse_partition_database_file_name(file_name) else {
-                continue;
             };
-            if let Some(existing) = discovered.insert(range, entry.path()) {
-                return Err(LimboError::Corrupt(format!(
-                    "time partition range [{}, {}) is represented by both '{}' and '{}'",
-                    range.start,
-                    range.end,
-                    existing.display(),
-                    file_name,
-                )));
+            for entry in entries {
+                let entry = entry.map_err(|error| {
+                    crate::error::io_error(error, "read time partition directory entry")
+                })?;
+                let file_type = entry.file_type().map_err(|error| {
+                    crate::error::io_error(error, "inspect time partition directory entry")
+                })?;
+                if file_type.is_dir() {
+                    directories.push((entry.path(), false));
+                    continue;
+                }
+                if !file_type.is_file() {
+                    continue;
+                }
+                let file_name = entry.file_name();
+                let Some(file_name) = file_name.to_str() else {
+                    continue;
+                };
+
+                let retired_sidecar_suffix = format!("{PARTITION_SIDECAR_SUFFIX}.retired");
+                if let Some(database_name) = file_name.strip_suffix(&retired_sidecar_suffix) {
+                    let database_path = scan_directory.join(database_name);
+                    let relative = database_path.strip_prefix(&directory).map_err(|_| {
+                        LimboError::InternalError(
+                            "scanned time partition path escaped its configured root".to_string(),
+                        )
+                    })?;
+                    let legacy_range = (is_root && allow_legacy_root_files)
+                        .then(|| parse_partition_database_file_name(database_name))
+                        .flatten();
+                    if !config.path_template.could_render_path(relative) && legacy_range.is_none() {
+                        continue;
+                    }
+                    let bytes = std::fs::read(entry.path()).map_err(|error| {
+                        crate::error::io_error(error, "read retired time partition sidecar")
+                    })?;
+                    let range = parse_partition_sidecar(&bytes).ok_or_else(|| {
+                        LimboError::Corrupt(format!(
+                            "retired time partition sidecar '{}' is not valid",
+                            entry.path().display()
+                        ))
+                    })?;
+                    if legacy_range.is_some_and(|legacy_range| legacy_range != range) {
+                        return Err(LimboError::Corrupt(format!(
+                            "retired time partition sidecar '{}' disagrees with its legacy file name",
+                            entry.path().display()
+                        )));
+                    }
+                    let legacy_path = legacy_range == Some(range);
+                    if config.path_for_range(range)? == database_path || legacy_path {
+                        retired_files.push((entry.path(), database_path));
+                    }
+                    continue;
+                }
+                if let Some(database_name) = file_name.strip_suffix(PARTITION_SIDECAR_SUFFIX) {
+                    let database_path = scan_directory.join(database_name);
+                    let relative = database_path.strip_prefix(&directory).map_err(|_| {
+                        LimboError::InternalError(
+                            "scanned time partition path escaped its configured root".to_string(),
+                        )
+                    })?;
+                    let legacy_range = (is_root && allow_legacy_root_files)
+                        .then(|| parse_partition_database_file_name(database_name))
+                        .flatten();
+                    if !config.path_template.could_render_path(relative) && legacy_range.is_none() {
+                        continue;
+                    }
+                    let bytes = std::fs::read(entry.path()).map_err(|error| {
+                        crate::error::io_error(error, "read time partition sidecar")
+                    })?;
+                    let range = parse_partition_sidecar(&bytes).ok_or_else(|| {
+                        LimboError::Corrupt(format!(
+                            "time partition sidecar '{}' is not valid",
+                            entry.path().display()
+                        ))
+                    })?;
+                    if legacy_range.is_some_and(|legacy_range| legacy_range != range) {
+                        return Err(LimboError::Corrupt(format!(
+                            "time partition sidecar '{}' disagrees with its legacy file name",
+                            entry.path().display()
+                        )));
+                    }
+                    let legacy_path = legacy_range == Some(range);
+                    if config.path_for_range(range)? != database_path && !legacy_path {
+                        continue;
+                    }
+                    if !database_path.try_exists().map_err(|error| {
+                        crate::error::io_error(error, "inspect time partition database")
+                    })? {
+                        orphaned_sidecars.push((entry.path(), database_path));
+                        continue;
+                    }
+                    insert_discovered_partition(&mut discovered, range, database_path, true)?;
+                    continue;
+                }
+
+                // Files from versions before configurable paths have no
+                // sidecar and live directly in the configured root.
+                if !is_root || !allow_legacy_root_files {
+                    continue;
+                }
+                if let Some(active_name) = file_name.strip_suffix(".retired") {
+                    if parse_partition_database_file_name(active_name).is_some() {
+                        retired_files.push((entry.path(), directory.join(active_name)));
+                    }
+                    continue;
+                }
+                if let Some(range) = parse_partition_database_file_name(file_name) {
+                    insert_discovered_partition(&mut discovered, range, entry.path(), false)?;
+                }
             }
         }
 
-        if !retired_files.is_empty() {
-            for (retired, active) in retired_files {
-                let remove = |path: &Path| match std::fs::remove_file(path) {
-                    Ok(()) => Ok(()),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    Err(error) => Err(crate::error::io_error(
-                        error,
-                        "remove retired time partition file",
-                    )),
-                };
-                remove(&active.with_extension("db-wal"))?;
-                remove(&active.with_extension("db-shm"))?;
-                remove(&retired)?;
+        for (retired, active) in retired_files {
+            discovered.retain(|_, (path, _)| path != &active);
+            remove_file_family_blocking(&active)?;
+            remove_file_family_blocking(&append_path_suffix(&active, "-wal"))?;
+            remove_file_if_present_blocking(&append_path_suffix(&active, "-shm"))?;
+            remove_file_if_present_blocking(&retired)?;
+            #[cfg(unix)]
+            crate::io::sync_parent_directory_blocking(&retired)?;
+        }
+        if !orphaned_sidecars.is_empty() {
+            let mut synced_directories = BTreeSet::new();
+            for (sidecar, database_path) in &orphaned_sidecars {
+                remove_file_family_blocking(database_path)?;
+                remove_file_family_blocking(&append_path_suffix(database_path, "-wal"))?;
+                remove_file_if_present_blocking(&append_path_suffix(database_path, "-shm"))?;
+                remove_file_if_present_blocking(sidecar)?;
+                if let Some(parent) = sidecar.parent() {
+                    synced_directories.insert(parent.to_path_buf());
+                }
             }
             #[cfg(unix)]
-            crate::io::sync_parent_directory_blocking(&directory.join("partition-cleanup"))?;
+            for directory in synced_directories {
+                crate::io::sync_parent_directory_blocking(&directory.join("partition-cleanup"))?;
+            }
         }
 
         let mut changed = false;
         let mut state = self.state.write();
-        for (&range, path) in &discovered {
+        for (&range, (path, has_sidecar)) in &discovered {
             if let Some(existing) = state.partitions.get(&range) {
                 existing.mark_materialized();
+                if *has_sidecar {
+                    existing.mark_sidecar_materialized();
+                }
                 if !existing.is_retiring() || existing.lease_count() != 0 {
                     continue;
                 }
             }
             state.partitions.insert(
                 range,
-                Arc::new(PartitionDescriptor::new(range, path.clone(), true)),
+                Arc::new(PartitionDescriptor::new(
+                    range,
+                    path.clone(),
+                    true,
+                    *has_sidecar,
+                )),
             );
             changed = true;
         }
@@ -1026,25 +1615,20 @@ impl PartitionCatalog {
         }
         drop(state);
         if !missing_sidecars.is_empty() {
+            let mut synced_directories = BTreeSet::new();
             for database_path in &missing_sidecars {
-                for sidecar in [
-                    database_path.with_extension("db-wal"),
-                    database_path.with_extension("db-shm"),
-                ] {
-                    match std::fs::remove_file(&sidecar) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => {
-                            return Err(crate::error::io_error(
-                                error,
-                                "remove orphaned time partition sidecar",
-                            ))
-                        }
-                    }
+                remove_file_family_blocking(database_path)?;
+                remove_file_family_blocking(&append_path_suffix(database_path, "-wal"))?;
+                remove_file_if_present_blocking(&append_path_suffix(database_path, "-shm"))?;
+                remove_file_if_present_blocking(&partition_sidecar_path(database_path))?;
+                if let Some(parent) = database_path.parent() {
+                    synced_directories.insert(parent.to_path_buf());
                 }
             }
             #[cfg(unix)]
-            crate::io::sync_parent_directory_blocking(&missing_sidecars[0])?;
+            for directory in synced_directories {
+                crate::io::sync_parent_directory_blocking(&directory.join("partition-cleanup"))?;
+            }
         }
         if changed {
             self.generation.fetch_add(1, Ordering::AcqRel);
@@ -1071,7 +1655,21 @@ impl PartitionCatalog {
             }
             return Ok(existing.clone());
         }
-        let descriptor = Arc::new(PartitionDescriptor::new(range, path, false));
+        if let Some(existing) = state
+            .partitions
+            .values()
+            .find(|descriptor| descriptor.path() == path)
+        {
+            return Err(LimboError::InvalidArgument(format!(
+                "time partition path template maps both [{}, {}) and [{}, {}) to '{}'",
+                existing.range().start,
+                existing.range().end,
+                range.start,
+                range.end,
+                path.display()
+            )));
+        }
+        let descriptor = Arc::new(PartitionDescriptor::new(range, path, false, false));
         state.partitions.insert(range, descriptor.clone());
         drop(state);
         self.generation.fetch_add(1, Ordering::AcqRel);
@@ -1322,5 +1920,225 @@ mod tests {
         }
         assert!(parse_partition_database_file_name("segment-00_1.db").is_none());
         assert!(parse_partition_database_file_name("segment-0_0.db").is_none());
+    }
+
+    #[test]
+    fn friendly_path_template_stays_unique_after_interval_change() {
+        let mut config = TimePartitionConfig::daily("archive");
+        config.path_template =
+            PartitionPathTemplate::new("{date}/camera-17/data{range_suffix}.db").unwrap();
+
+        let daily = config
+            .path_for_range(config.range_for_timestamp(1).unwrap())
+            .unwrap();
+        config.interval_micros = 60 * 60 * 1_000_000;
+        let hourly = config
+            .path_for_range(config.range_for_timestamp(1).unwrap())
+            .unwrap();
+
+        assert_eq!(daily, Path::new("archive/1970-01-01/camera-17/data.db"));
+        assert_eq!(
+            hourly,
+            Path::new("archive/1970-01-01/camera-17/data-segment-0_3600000000.db")
+        );
+    }
+
+    #[test]
+    fn path_template_rejects_ambiguous_or_escaping_paths() {
+        assert!(PartitionPathTemplate::new("{date}/camera/data.db").is_err());
+        assert!(PartitionPathTemplate::new("../{partition}").is_err());
+        assert!(PartitionPathTemplate::new("/{partition}").is_err());
+        assert!(PartitionPathTemplate::new("{unknown}.db").is_err());
+        assert!(PartitionPathTemplate::new("bad}{partition}").is_err());
+    }
+
+    #[test]
+    fn partition_only_template_supports_the_full_timestamp_range() {
+        let template = PartitionPathTemplate::new("{partition}").unwrap();
+        let range = PartitionRange {
+            start: i64::MIN,
+            end: i64::MIN + 1,
+        };
+
+        assert_eq!(
+            template.render(range).unwrap(),
+            Path::new(&partition_database_file_name(range).unwrap())
+        );
+    }
+
+    #[test]
+    fn path_configuration_is_fixed_after_a_range_is_loaded() {
+        let catalog = PartitionCatalog::new(TimePartitionConfig::daily("archive")).unwrap();
+        catalog.resolve(1).unwrap();
+
+        assert!(catalog
+            .configure_paths("other-archive", "{date}/camera/data{range_suffix}.db")
+            .is_err());
+    }
+
+    #[test]
+    fn explicit_path_configuration_cannot_be_replaced_by_another_opener() {
+        let catalog = PartitionCatalog::new(TimePartitionConfig::daily("archive")).unwrap();
+        catalog
+            .configure_paths("archive", "{date}/plugin-a/data{range_suffix}.db")
+            .unwrap();
+
+        assert!(catalog
+            .configure_paths("archive", "{date}/plugin-b/data{range_suffix}.db")
+            .is_err());
+        catalog
+            .configure_paths("archive", "{date}/plugin-a/data{range_suffix}.db")
+            .unwrap();
+    }
+
+    #[test]
+    fn nested_sidecar_restores_an_exact_range() {
+        let directory = tempfile::tempdir().unwrap();
+        let catalog = PartitionCatalog::new(TimePartitionConfig::daily(directory.path())).unwrap();
+        catalog
+            .configure_paths(directory.path(), "{date}/camera/data{range_suffix}.db")
+            .unwrap();
+        catalog.register_table(table("events", 1)).unwrap();
+        let range = PartitionRange {
+            start: 0,
+            end: DAY_MICROS,
+        };
+        let database = directory.path().join("1970-01-01/camera/data.db");
+        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+        std::fs::write(&database, []).unwrap();
+        std::fs::write(
+            partition_sidecar_path(&database),
+            partition_sidecar_bytes(range),
+        )
+        .unwrap();
+
+        catalog.rescan_files().unwrap();
+        let descriptor = catalog.descriptor_for_range(range).unwrap();
+        assert_eq!(descriptor.path(), database);
+        assert!(descriptor.has_sidecar());
+    }
+
+    #[test]
+    fn nested_scan_ignores_another_path_template_in_the_same_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let catalog = PartitionCatalog::new(TimePartitionConfig::daily(directory.path())).unwrap();
+        catalog
+            .configure_paths(directory.path(), "{date}/plugin-a/data{range_suffix}.db")
+            .unwrap();
+        catalog.register_table(table("events", 1)).unwrap();
+        let range = PartitionRange {
+            start: 0,
+            end: DAY_MICROS,
+        };
+
+        let own_database = directory.path().join("1970-01-01/plugin-a/data.db");
+        std::fs::create_dir_all(own_database.parent().unwrap()).unwrap();
+        std::fs::write(&own_database, []).unwrap();
+        std::fs::write(
+            partition_sidecar_path(&own_database),
+            partition_sidecar_bytes(range),
+        )
+        .unwrap();
+
+        let other_database = directory.path().join("1970-01-01/plugin-b/data.db");
+        std::fs::create_dir_all(other_database.parent().unwrap()).unwrap();
+        std::fs::write(&other_database, []).unwrap();
+        let other_sidecar = partition_sidecar_path(&other_database);
+        std::fs::write(&other_sidecar, b"another plugin owns this file").unwrap();
+
+        let retired_database = directory.path().join("1970-01-02/plugin-b/data.db");
+        std::fs::create_dir_all(retired_database.parent().unwrap()).unwrap();
+        std::fs::write(&retired_database, []).unwrap();
+        let retired_sidecar =
+            append_path_suffix(&partition_sidecar_path(&retired_database), ".retired");
+        std::fs::write(
+            &retired_sidecar,
+            partition_sidecar_bytes(PartitionRange {
+                start: DAY_MICROS,
+                end: 2 * DAY_MICROS,
+            }),
+        )
+        .unwrap();
+
+        let legacy_database = directory.path().join("1970-01-03.db");
+        std::fs::write(&legacy_database, []).unwrap();
+
+        catalog.rescan_files().unwrap();
+
+        assert_eq!(
+            catalog.descriptor_for_range(range).unwrap().path(),
+            own_database
+        );
+        assert!(other_database.exists());
+        assert!(other_sidecar.exists());
+        assert!(retired_database.exists());
+        assert!(retired_sidecar.exists());
+        assert!(legacy_database.exists());
+        assert!(catalog
+            .descriptor_for_range(PartitionRange {
+                start: 2 * DAY_MICROS,
+                end: 3 * DAY_MICROS,
+            })
+            .is_none());
+    }
+
+    #[test]
+    fn missing_base_file_removes_every_orphaned_chunk_before_recreation() {
+        let directory = tempfile::tempdir().unwrap();
+        let catalog = PartitionCatalog::new(TimePartitionConfig::daily(directory.path())).unwrap();
+        catalog
+            .configure_paths(directory.path(), "{date}/plugin-a/data{range_suffix}.db")
+            .unwrap();
+        catalog.register_table(table("events", 1)).unwrap();
+        let range = PartitionRange {
+            start: 0,
+            end: DAY_MICROS,
+        };
+        let database = directory.path().join("1970-01-01/plugin-a/data.db");
+        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+        let database_chunk = append_path_suffix(&database, ".001");
+        let database_chunk_after_gap = append_path_suffix(&database, ".002");
+        let wal = append_path_suffix(&database, "-wal");
+        let wal_chunk = append_path_suffix(&wal, ".001");
+        let sidecar = partition_sidecar_path(&database);
+        for path in [&database_chunk, &database_chunk_after_gap, &wal, &wal_chunk] {
+            std::fs::write(path, [1]).unwrap();
+        }
+        std::fs::remove_file(&database_chunk).unwrap();
+        std::fs::write(&sidecar, partition_sidecar_bytes(range)).unwrap();
+
+        catalog.rescan_files().unwrap();
+
+        for path in [
+            database_chunk,
+            database_chunk_after_gap,
+            wal,
+            wal_chunk,
+            sidecar,
+        ] {
+            assert!(!path.exists(), "{} was not removed", path.display());
+        }
+        assert!(catalog.descriptor_for_range(range).is_none());
+    }
+
+    #[test]
+    fn retired_default_path_is_not_rediscovered_from_its_remaining_database() {
+        let directory = tempfile::tempdir().unwrap();
+        let catalog = PartitionCatalog::new(TimePartitionConfig::daily(directory.path())).unwrap();
+        catalog.register_table(table("events", 1)).unwrap();
+        let range = PartitionRange {
+            start: 0,
+            end: DAY_MICROS,
+        };
+        let database = directory.path().join("1970-01-01.db");
+        let retired_sidecar = append_path_suffix(&partition_sidecar_path(&database), ".retired");
+        std::fs::write(&database, [1]).unwrap();
+        std::fs::write(&retired_sidecar, partition_sidecar_bytes(range)).unwrap();
+
+        catalog.rescan_files().unwrap();
+
+        assert!(catalog.descriptor_for_range(range).is_none());
+        assert!(!database.exists());
+        assert!(!retired_sidecar.exists());
     }
 }

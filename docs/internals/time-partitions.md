@@ -38,6 +38,70 @@ let connection = db.connect()?;
 connection.set_time_partition_interval_micros(HOUR)?;
 ```
 
+The physical path is configurable independently of the interval. The template
+is relative to a configured root and may contain `{partition}`, `{date}`,
+`{year}`, `{month}`, `{day}`, `{hour}`, `{minute}`, `{second}`,
+`{range_start}`, `{range_end}`, and `{range_suffix}`. A template must preserve
+the exact range identity: use `{partition}`, both exact boundary placeholders,
+or a UTC date together with `{range_suffix}`. The suffix is empty for an exact
+UTC day and contains both boundaries for every other interval, so this example
+keeps friendly daily paths without colliding after an interval change:
+
+```rust,ignore
+let plugin_id = validated_plugin_id();
+let path_template = format!("{{date}}/{plugin_id}/data{{range_suffix}}.db");
+
+let db = turso::Builder::new_local("plugin.db")
+    .time_partition_paths("recorder-data", path_template)
+    .time_partition_interval_micros(DAY_MICROS)
+    .build()
+    .await?;
+```
+
+For plugin `analytics-7`, daily files use paths such as
+`recorder-data/2026-08-22/analytics-7/data.db`. If the interval changes to one
+hour during that day, new rows use a non-colliding path such as
+`data-segment-1787410800000000_1787414400000000.db`; the daily file remains
+queryable. Treat application values embedded in the template as path
+components and validate them before constructing the template. Absolute paths,
+`.` and `..` components, unknown placeholders, and masks that can reuse a path
+for different ranges are rejected.
+
+The root and template are runtime configuration. Apply the same values on every
+fresh open, before loading a time range. They cannot be changed on a live
+`Database`; create a new `Database` instance to use another path layout. The
+interval itself remains runtime-changeable.
+
+## Bounded physical files
+
+The Rust builder can expose each database and WAL as one logical file while
+keeping every physical file below a configured limit:
+
+```rust,ignore
+let db = turso::Builder::new_local("plugin.db")
+    .max_physical_file_size_bytes(2 * 1024 * 1024 * 1024)
+    .time_partition_paths("recorder-data", path_template)
+    .time_partition_interval_micros(DAY_MICROS)
+    .build()
+    .await?;
+```
+
+The limit must be at least 64 KiB and a multiple of 64 KiB. The first physical
+chunk keeps the logical path; later chunks append `.001`, `.002`, and so on.
+For example, one range may consist of `data.db`, `data.db.001`, and
+`data.db.002`. WAL files use the same rule. SQL, transactions, encryption,
+checkpointing, discovery, and retention continue to address the complete chunk
+family as one database.
+
+Use the same limit on every reopen after a file has rolled over. Removing a
+middle chunk manually is corruption, just as removing bytes from the middle of
+an ordinary SQLite file would be. Delete a time range through the retention API
+or remove the whole logical database family while it is closed. Multiprocess
+WAL and custom `DatabaseStorage` are not supported with a physical-file limit.
+A group-commit manifest is atomically renamed and therefore must fit in one
+physical chunk; if an unusually small limit and a transaction spanning many
+time ranges exceed it, the transaction fails before publishing any commit.
+
 Encryption is configured on the same builder before the first connection. Load
 the key from recorder-managed secret storage rather than embedding it in source:
 
@@ -142,11 +206,14 @@ database. Move or restore the main database and its partition directory only to
 the same canonical path. A stable database identifier is required before
 arbitrary relocation can be supported safely.
 
-The partition directory is currently fixed at `<database>.partitions`. Commit
-recovery accepts only the explicitly configured main WAL and strictly parsed
-date or exact-range WAL names in that directory, so an untrusted manifest cannot
-redirect recovery writes to an unrelated file. The entire directory is reserved
-for the partition engine; attempting to expose one of its files through SQL
+Without explicit path configuration, the partition root remains
+`<database>.partitions` and the default `{partition}` template preserves the
+legacy date or exact-range names. Commit recovery accepts only the configured
+main WAL and range paths recalculated from the exact range identities in the
+checksummed commit manifest, so an untrusted manifest cannot redirect recovery
+writes to an unrelated file. Version-one manifests remain accepted only for the
+strict legacy default layout. Paths matched by this database are reserved for
+the partition engine; attempting to expose one of its files through SQL
 `ATTACH` is rejected.
 
 ## Production-readiness checks

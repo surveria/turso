@@ -3554,24 +3554,38 @@ impl Connection {
                         .try_exists()
                         .map_err(|error| io_error(error, "inspect time partition directory"))?;
                     if !self.db.is_readonly() && !directory_exists {
+                        let mut created_directories = Vec::new();
+                        let mut current = parent;
+                        while !current.try_exists().map_err(|error| {
+                            io_error(error, "inspect time partition directory parent")
+                        })? {
+                            created_directories.push(current.to_path_buf());
+                            current = current.parent().ok_or_else(|| {
+                                LimboError::InvalidArgument(format!(
+                                    "time partition directory '{}' has no existing ancestor",
+                                    parent.display()
+                                ))
+                            })?;
+                        }
                         std::fs::create_dir_all(parent)
                             .map_err(|error| io_error(error, "create time partition directory"))?;
-                        let parent = parent.to_str().ok_or_else(|| {
-                            LimboError::InvalidArgument(
-                                "time partition directory path is not valid UTF-8".to_string(),
-                            )
-                        })?;
-                        let completion = self.db.io.sync_parent_directory(
-                            parent,
-                            Completion::new_sync(|_| {}),
-                            crate::io::FileSyncType::Fsync,
-                        )?;
-                        *state = PartitionOpenState::SyncDirectory {
-                            completion: completion.clone(),
+                        let paths = created_directories
+                            .iter()
+                            .rev()
+                            .map(|directory| {
+                                directory.to_str().map(str::to_string).ok_or_else(|| {
+                                    LimboError::InvalidArgument(
+                                        "time partition directory path is not valid UTF-8"
+                                            .to_string(),
+                                    )
+                                })
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        *state = PartitionOpenState::SyncDirectories {
+                            paths,
+                            index: 0,
+                            completion: None,
                         };
-                        if !completion.finished() {
-                            return Ok(IOResult::IO(crate::types::IOCompletions(completion)));
-                        }
                         continue;
                     }
                     let path = path.to_str().ok_or_else(|| {
@@ -3603,21 +3617,32 @@ impl Connection {
                         };
                     }
                 }
-                PartitionOpenState::SyncDirectory { completion } => {
-                    if !completion.finished() {
-                        return Ok(IOResult::IO(crate::types::IOCompletions(
-                            completion.clone(),
-                        )));
+                PartitionOpenState::SyncDirectories {
+                    paths,
+                    index,
+                    completion,
+                } => {
+                    if let Some(pending) = completion.take() {
+                        if !pending.finished() {
+                            *completion = Some(pending.clone());
+                            return Ok(IOResult::IO(crate::types::IOCompletions(pending)));
+                        }
+                        if let Some(error) = pending.get_error() {
+                            return Err(LimboError::CompletionError(error));
+                        }
+                        *index += 1;
                     }
-                    if !completion.succeeded() {
-                        let error =
-                            completion
-                                .get_error()
-                                .unwrap_or(crate::CompletionError::IOError(
-                                    std::io::ErrorKind::Other,
-                                    "sync time partition directory parent",
-                                ));
-                        return Err(LimboError::CompletionError(error));
+                    if *index < paths.len() {
+                        let pending = self.db.io.sync_parent_directory(
+                            &paths[*index],
+                            Completion::new_sync(|_| {}),
+                            crate::io::FileSyncType::Fsync,
+                        )?;
+                        *completion = Some(pending.clone());
+                        if !pending.finished() {
+                            return Ok(IOResult::IO(crate::types::IOCompletions(pending)));
+                        }
+                        continue;
                     }
                     *state = PartitionOpenState::Start;
                 }
@@ -3966,6 +3991,19 @@ impl Connection {
                     }
                     drop(physical_schema);
 
+                    if !descriptor.has_sidecar() && !self.db.is_readonly() {
+                        let publish =
+                            Box::new(crate::partition::PartitionSidecarPublish::new(descriptor)?);
+                        *state = PartitionOpenState::PublishSidecar {
+                            descriptor: descriptor.clone(),
+                            schema_generation: *schema_generation,
+                            connection: connection.clone(),
+                            pager: pager.clone(),
+                            publish,
+                        };
+                        continue;
+                    }
+
                     let handle = Arc::new(PartitionHandle {
                         descriptor: descriptor.clone(),
                         connection: connection.clone(),
@@ -3988,6 +4026,165 @@ impl Connection {
                         .clone();
                     *state = PartitionOpenState::Done;
                     return Ok(IOResult::Done(handle));
+                }
+                PartitionOpenState::PublishSidecar {
+                    descriptor,
+                    schema_generation,
+                    connection,
+                    pager,
+                    publish,
+                } => {
+                    use crate::partition::PartitionSidecarPublishPhase;
+
+                    match &mut publish.phase {
+                        PartitionSidecarPublishPhase::Start => {
+                            match self.db.io.remove_file(&publish.temporary_path) {
+                                Ok(()) => {}
+                                Err(LimboError::CompletionError(
+                                    crate::CompletionError::IOError(
+                                        std::io::ErrorKind::NotFound,
+                                        _,
+                                    ),
+                                )) => {}
+                                Err(error) => return Err(error),
+                            }
+                            let file = self.db.io.open_file(
+                                &publish.temporary_path,
+                                crate::OpenFlags::Create | crate::OpenFlags::NoLock,
+                                false,
+                            )?;
+                            let completion = file.truncate(0, Completion::new_trunc(|_| {}))?;
+                            publish.file = Some(file);
+                            publish.phase =
+                                PartitionSidecarPublishPhase::Truncating(completion.clone());
+                            if !completion.finished() {
+                                return Ok(IOResult::IO(crate::types::IOCompletions(completion)));
+                            }
+                        }
+                        PartitionSidecarPublishPhase::Truncating(completion) => {
+                            if !completion.finished() {
+                                return Ok(IOResult::IO(crate::types::IOCompletions(
+                                    completion.clone(),
+                                )));
+                            }
+                            if let Some(error) = completion.get_error() {
+                                return Err(LimboError::CompletionError(error));
+                            }
+                            let file = publish
+                                .file
+                                .as_ref()
+                                .expect("sidecar file is open while truncating");
+                            let expected = i32::try_from(publish.buffer.len())
+                                .map_err(|_| LimboError::IntegerOverflow)?;
+                            let completion = file.pwrite(
+                                0,
+                                publish.buffer.clone(),
+                                Completion::new_write(move |result| {
+                                    if let Ok(written) = result {
+                                        crate::turso_assert_eq!(
+                                            written,
+                                            expected,
+                                            "time partition sidecar write must be complete"
+                                        );
+                                    }
+                                }),
+                            )?;
+                            publish.phase =
+                                PartitionSidecarPublishPhase::Writing(completion.clone());
+                            if !completion.finished() {
+                                return Ok(IOResult::IO(crate::types::IOCompletions(completion)));
+                            }
+                        }
+                        PartitionSidecarPublishPhase::Writing(completion) => {
+                            if !completion.finished() {
+                                return Ok(IOResult::IO(crate::types::IOCompletions(
+                                    completion.clone(),
+                                )));
+                            }
+                            if let Some(error) = completion.get_error() {
+                                return Err(LimboError::CompletionError(error));
+                            }
+                            let file = publish
+                                .file
+                                .as_ref()
+                                .expect("sidecar file is open while writing");
+                            let completion = file.sync(
+                                Completion::new_sync(|_| {}),
+                                crate::io::FileSyncType::Fsync,
+                            )?;
+                            publish.phase =
+                                PartitionSidecarPublishPhase::Syncing(completion.clone());
+                            if !completion.finished() {
+                                return Ok(IOResult::IO(crate::types::IOCompletions(completion)));
+                            }
+                        }
+                        PartitionSidecarPublishPhase::Syncing(completion) => {
+                            if !completion.finished() {
+                                return Ok(IOResult::IO(crate::types::IOCompletions(
+                                    completion.clone(),
+                                )));
+                            }
+                            if let Some(error) = completion.get_error() {
+                                return Err(LimboError::CompletionError(error));
+                            }
+                            publish.file = None;
+                            publish.phase = PartitionSidecarPublishPhase::Renaming;
+                        }
+                        PartitionSidecarPublishPhase::Renaming => {
+                            self.db
+                                .io
+                                .rename_file(&publish.temporary_path, &publish.path)?;
+                            publish.phase = PartitionSidecarPublishPhase::Renamed;
+                        }
+                        PartitionSidecarPublishPhase::Renamed => {
+                            let completion = self.db.io.sync_parent_directory(
+                                &publish.path,
+                                Completion::new_sync(|_| {}),
+                                crate::io::FileSyncType::Fsync,
+                            )?;
+                            publish.phase =
+                                PartitionSidecarPublishPhase::SyncingDirectory(completion.clone());
+                            if !completion.finished() {
+                                return Ok(IOResult::IO(crate::types::IOCompletions(completion)));
+                            }
+                        }
+                        PartitionSidecarPublishPhase::SyncingDirectory(completion) => {
+                            if !completion.finished() {
+                                return Ok(IOResult::IO(crate::types::IOCompletions(
+                                    completion.clone(),
+                                )));
+                            }
+                            if let Some(error) = completion.get_error() {
+                                return Err(LimboError::CompletionError(error));
+                            }
+                            publish.phase = PartitionSidecarPublishPhase::Done;
+                        }
+                        PartitionSidecarPublishPhase::Done => {
+                            descriptor.mark_sidecar_materialized();
+                            descriptor.mark_materialized();
+                            let handle = Arc::new(PartitionHandle {
+                                descriptor: descriptor.clone(),
+                                connection: connection.clone(),
+                                pager: pager.clone(),
+                                schema_generation: *schema_generation,
+                            });
+                            let handle = self
+                                .partition_handles
+                                .write()
+                                .entry(descriptor.range())
+                                .and_modify(|current| {
+                                    if current.schema_generation < *schema_generation
+                                        || !Arc::ptr_eq(&current.descriptor, descriptor)
+                                    {
+                                        *current = handle.clone();
+                                    }
+                                })
+                                .or_insert_with(|| handle.clone())
+                                .clone();
+                            *state = PartitionOpenState::Done;
+                            return Ok(IOResult::Done(handle));
+                        }
+                    }
                 }
                 PartitionOpenState::Done => {
                     return Err(LimboError::InternalError(
@@ -4180,6 +4377,19 @@ impl Connection {
         self.db.set_time_partition_interval_micros(interval_micros)
     }
 
+    pub fn configure_time_partition_paths(
+        &self,
+        directory: impl Into<std::path::PathBuf>,
+        path_template: &str,
+    ) -> Result<()> {
+        self.db
+            .configure_time_partition_paths(directory, path_template)
+    }
+
+    pub fn time_partition_path_configuration(&self) -> (std::path::PathBuf, String) {
+        self.db.time_partition_path_configuration()
+    }
+
     pub(crate) fn with_partition_pagers<R>(&self, f: impl FnOnce(&[Arc<Pager>]) -> R) -> R {
         let pagers: Vec<Arc<Pager>> = self
             .partition_handles
@@ -4198,6 +4408,7 @@ impl Connection {
             .filter(|handle| handle.pager.holds_write_lock())
             .map(|handle| crate::partition::commit::GroupCommitPager {
                 wal_path: handle.connection.db.wal_path().to_string(),
+                range: Some(handle.descriptor.range()),
                 pager: handle.pager.clone(),
             })
             .collect();

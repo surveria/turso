@@ -3,7 +3,7 @@
 use crate::io::FileSyncType;
 use crate::sync::Mutex;
 use crate::sync::OnceLock;
-use crate::{turso_assert, turso_assert_greater_than, turso_debug_assert};
+use crate::{turso_assert, turso_assert_eq, turso_assert_greater_than, turso_debug_assert};
 use branches::mark_unlikely;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::array;
@@ -454,6 +454,8 @@ impl TursoRwLock {
 pub struct PreparedFrames {
     /// File offset for the first frame
     pub offset: u64,
+    /// Checksum seed used by the first frame in this batch.
+    pub start_checksum: (u32, u32),
     /// Serialized frame buffers
     pub bufs: Vec<Arc<Buffer>>,
     /// Per-frame metadata: (page_ref, frame_id, cumulative_checksum)
@@ -712,6 +714,10 @@ pub trait Wal: Debug + Send + Sync {
         db_size_on_commit: Option<u32>,
         prev: Option<&PreparedFrames>,
     ) -> Result<PreparedFrames>;
+
+    /// Build the uncommitted form of a prepared commit batch without
+    /// transforming its page bodies a second time.
+    fn stage_frames_for_group_commit(&self, committed: &PreparedFrames) -> Result<PreparedFrames>;
 
     /// For each prepared frame, update in-memory WAL index and rolling checksum
     /// and advance max_frame to make committed frames visible to readers.
@@ -4418,6 +4424,7 @@ impl Wal for WalFile {
         if next_frame_id == 1 {
             rolling_checksum = (header.checksum_1, header.checksum_2);
         }
+        let start_checksum = rolling_checksum;
 
         let first_frame_id = next_frame_id;
 
@@ -4454,11 +4461,73 @@ impl Wal for WalFile {
         let offset = self.frame_offset(first_frame_id);
         Ok(PreparedFrames {
             offset,
+            start_checksum,
             bufs,
             metadata,
             final_checksum: rolling_checksum,
             final_max_frame: next_frame_id - 1,
             epoch,
+        })
+    }
+
+    fn stage_frames_for_group_commit(&self, committed: &PreparedFrames) -> Result<PreparedFrames> {
+        turso_assert!(
+            !committed.bufs.is_empty(),
+            "group commit requires at least one prepared WAL frame"
+        );
+        turso_assert_eq!(
+            committed.bufs.len(),
+            committed.metadata.len(),
+            "prepared WAL buffers and metadata must have the same length"
+        );
+
+        let last_index = committed.bufs.len() - 1;
+        let committed_last = &committed.bufs[last_index];
+        let committed_db_size = u32::from_be_bytes(
+            committed_last.as_slice()[4..8]
+                .try_into()
+                .expect("WAL frame header is present"),
+        );
+        if committed_db_size == 0 {
+            return Err(LimboError::InternalError(
+                "group commit requires a final WAL frame with a commit marker".to_string(),
+            ));
+        }
+
+        let staged_last = Arc::new(self.buffer_pool.get_wal_frame());
+        turso_assert_eq!(
+            staged_last.len(),
+            committed_last.len(),
+            "staged and committed WAL frames must have the same length"
+        );
+        staged_last
+            .as_mut_slice()
+            .copy_from_slice(committed_last.as_slice());
+        staged_last.as_mut_slice()[4..8].copy_from_slice(&0u32.to_be_bytes());
+
+        let previous_checksum = if last_index == 0 {
+            committed.start_checksum
+        } else {
+            committed.metadata[last_index - 1].2
+        };
+        let staged_checksum = recompute_wal_frame_checksum(
+            staged_last.as_mut_slice(),
+            &self.coordination.wal_header(),
+            previous_checksum,
+        );
+
+        let mut bufs = committed.bufs.clone();
+        bufs[last_index] = staged_last;
+        let mut metadata = committed.metadata.clone();
+        metadata[last_index].2 = staged_checksum;
+        Ok(PreparedFrames {
+            offset: committed.offset,
+            start_checksum: committed.start_checksum,
+            bufs,
+            metadata,
+            final_checksum: staged_checksum,
+            final_max_frame: committed.final_max_frame,
+            epoch: committed.epoch,
         })
     }
 
@@ -6847,6 +6916,81 @@ pub mod test {
         let completion = wal.read_frame_raw(1, &mut frame).unwrap();
         io.wait_for_completion(completion).unwrap();
         assert_eq!(&frame[WAL_FRAME_HEADER_SIZE..], expected.as_slice());
+    }
+
+    #[test]
+    fn encrypted_group_commit_stages_the_exact_transformed_page_bodies() {
+        let page_size = 4096;
+        let (_io, buffer_pool, wal) = make_initialized_memory_wal(page_size);
+        set_test_encryption(&wal, page_size as usize);
+        let pages = vec![
+            page_with_pattern(2, 0x20, &buffer_pool),
+            page_with_pattern(3, 0x30, &buffer_pool),
+            page_with_pattern(4, 0x40, &buffer_pool),
+        ];
+        for page in &pages {
+            page.get_contents().as_ptr()[page_size as usize - 64..].fill(0);
+        }
+
+        let committed = wal
+            .prepare_frames(&pages, PageSize::new(page_size).unwrap(), Some(4), None)
+            .unwrap();
+        let staged = wal.stage_frames_for_group_commit(&committed).unwrap();
+
+        assert_eq!(staged.offset, committed.offset);
+        assert_eq!(staged.bufs.len(), committed.bufs.len());
+        for index in 0..committed.bufs.len() - 1 {
+            assert!(Arc::ptr_eq(&staged.bufs[index], &committed.bufs[index]));
+        }
+        for (staged, committed) in staged.bufs.iter().zip(&committed.bufs) {
+            assert_eq!(
+                &staged.as_slice()[WAL_FRAME_HEADER_SIZE..],
+                &committed.as_slice()[WAL_FRAME_HEADER_SIZE..]
+            );
+        }
+        let staged_last = staged.bufs.last().unwrap().as_slice();
+        let committed_last = committed.bufs.last().unwrap().as_slice();
+        assert_eq!(u32::from_be_bytes(staged_last[4..8].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_be_bytes(committed_last[4..8].try_into().unwrap()),
+            4
+        );
+
+        let header = wal.coordination.wal_header();
+        for prepared in [&staged, &committed] {
+            let mut rolling = prepared.start_checksum;
+            for (index, frame) in prepared.bufs.iter().enumerate() {
+                let mut copy = frame.as_slice().to_vec();
+                rolling = sqlite3_ondisk::recompute_wal_frame_checksum(&mut copy, &header, rolling);
+                assert_eq!(rolling, prepared.metadata[index].2);
+            }
+            assert_eq!(rolling, prepared.final_checksum);
+        }
+
+        let single_page = page_with_pattern(5, 0x50, &buffer_pool);
+        single_page.get_contents().as_ptr()[page_size as usize - 64..].fill(0);
+        let single_committed = wal
+            .prepare_frames(
+                &[single_page],
+                PageSize::new(page_size).unwrap(),
+                Some(5),
+                None,
+            )
+            .unwrap();
+        let single_staged = wal
+            .stage_frames_for_group_commit(&single_committed)
+            .unwrap();
+        let mut single_frame = single_staged.bufs[0].as_slice().to_vec();
+        let single_checksum = sqlite3_ondisk::recompute_wal_frame_checksum(
+            &mut single_frame,
+            &header,
+            single_staged.start_checksum,
+        );
+        assert_eq!(single_checksum, single_staged.final_checksum);
+        assert_eq!(
+            &single_staged.bufs[0].as_slice()[WAL_FRAME_HEADER_SIZE..],
+            &single_committed.bufs[0].as_slice()[WAL_FRAME_HEADER_SIZE..]
+        );
     }
 
     #[cfg(feature = "checksum")]

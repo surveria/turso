@@ -4735,8 +4735,8 @@ impl Pager {
         // Chain from previous batch if any
         let prev = commit_info.prepared_frames.last();
         if commit_info.group_commit && is_commit_frame {
-            let staged = wal.prepare_frames(&pages, page_sz, None, prev)?;
             let prepared = wal.prepare_frames(&pages, page_sz, commit_flag, prev)?;
+            let staged = wal.stage_frames_for_group_commit(&prepared)?;
             tracing::debug!(
                 "prepare_collected_frames(group): offset={}",
                 prepared.offset

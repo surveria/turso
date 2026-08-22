@@ -825,6 +825,296 @@ async fn encrypted_time_partitions_follow_runtime_interval_changes() {
         ids.push(row.get::<i64>(0).unwrap());
     }
     assert_eq!(ids, vec![1, 2]);
+    drop(rows);
+    drop(conn);
+    drop(db);
+
+    let db = Builder::new_local(db_file)
+        .experimental_encryption(true)
+        .with_encryption(encryption)
+        .time_partition_interval_micros(HOUR)
+        .build()
+        .await
+        .unwrap();
+    let conn = db.connect().unwrap();
+    let mut rows = conn
+        .query("SELECT id FROM events ORDER BY id", ())
+        .await
+        .unwrap();
+    let mut reopened_ids = Vec::new();
+    while let Some(row) = rows.next().await.unwrap() {
+        reopened_ids.push(row.get::<i64>(0).unwrap());
+    }
+    assert_eq!(reopened_ids, vec![1, 2]);
+}
+
+#[tokio::test]
+async fn bounded_encrypted_partition_files_reopen_and_delete_as_one_database() {
+    const LIMIT: u64 = 64 * 1024;
+    const DAILY_ROWS: i64 = 320;
+    const HOUR: i64 = 60 * 60 * 1_000_000;
+    const DAY: i64 = 24 * HOUR;
+    const DAY_START: i64 = 1_787_356_800_000_000;
+
+    fn files_below(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
+        let mut directories = vec![root.to_path_buf()];
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    directories.push(entry.path());
+                } else {
+                    files.push(entry.path());
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let logical_database = temp.path().join("plugin-catalog.db");
+    let partition_root = temp.path().join("archive");
+    let encryption = EncryptionOpts {
+        hexkey: "b1bbfda4f589dc9daaf004fe21111e00dc00c98237102f5c7002a5669fc76327".to_string(),
+        cipher: "aegis256".to_string(),
+    };
+    let open = || {
+        Builder::new_local(logical_database.to_str().unwrap())
+            .experimental_encryption(true)
+            .with_encryption(encryption.clone())
+            .max_physical_file_size_bytes(LIMIT)
+            .time_partition_paths(
+                partition_root.clone(),
+                "{date}/plugin-7/data{range_suffix}.db",
+            )
+    };
+
+    {
+        let db = open().build().await.unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "CREATE TABLE events(\
+                id INTEGER PRIMARY KEY, \
+                ts INTEGER NOT NULL, \
+                value TEXT NOT NULL, \
+                payload BLOB NOT NULL\
+             ) PARTITION BY (ts)",
+            (),
+        )
+        .await
+        .unwrap();
+        for id in 0..DAILY_ROWS {
+            conn.execute(
+                &format!(
+                    "INSERT INTO events VALUES(\
+                        {id}, {}, 'multiplex-secret', zeroblob(2048)\
+                     )",
+                    DAY_START + id
+                ),
+                (),
+            )
+            .await
+            .unwrap();
+        }
+        conn.set_time_partition_interval_micros(HOUR).unwrap();
+        conn.execute(
+            &format!(
+                "INSERT INTO events VALUES(\
+                    1000, {}, 'multiplex-secret', zeroblob(2048)\
+                 )",
+                DAY_START + HOUR
+            ),
+            (),
+        )
+        .await
+        .unwrap();
+
+        let mut rows = conn.query("SELECT count(*) FROM events", ()).await.unwrap();
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            DAILY_ROWS + 1
+        );
+    }
+
+    let daily = partition_root.join("2026-08-22/plugin-7/data.db");
+    assert!(daily.exists());
+    assert!(
+        daily.parent().unwrap().join("data.db.001").exists(),
+        "automatic checkpointing must move the daily database across a physical-file boundary"
+    );
+    assert!(partition_root
+        .join("2026-08-22/plugin-7/data.db.tpartition")
+        .exists());
+    let files = files_below(temp.path());
+    assert!(
+        files.iter().any(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".001"))
+        }),
+        "the workload must cross at least one physical-file boundary: {files:?}"
+    );
+    for file in &files {
+        assert!(
+            file.metadata().unwrap().len() <= LIMIT,
+            "{} exceeded the configured physical-file limit",
+            file.display()
+        );
+        assert!(
+            !std::fs::read(file)
+                .unwrap()
+                .windows(b"multiplex-secret".len())
+                .any(|bytes| bytes == b"multiplex-secret"),
+            "encrypted database data leaked into {}",
+            file.display()
+        );
+    }
+
+    {
+        let physical = Builder::new_local(daily.to_str().unwrap())
+            .experimental_encryption(true)
+            .with_encryption(encryption.clone())
+            .max_physical_file_size_bytes(LIMIT)
+            .build()
+            .await
+            .unwrap();
+        let physical = physical.connect().unwrap();
+        let mut rows = physical
+            .query("SELECT id FROM events ORDER BY id", ())
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            ids.push(row.get::<i64>(0).unwrap());
+        }
+        assert_eq!(ids, (0..DAILY_ROWS).collect::<Vec<_>>());
+    }
+
+    {
+        let db = open()
+            .time_partition_interval_micros(HOUR)
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        let mut rows = conn.query("SELECT count(*) FROM events", ()).await.unwrap();
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            DAILY_ROWS + 1
+        );
+        drop(rows);
+
+        conn.delete_time_partition_range(turso::PartitionRange {
+            start: DAY_START,
+            end: DAY_START + DAY,
+        })
+        .unwrap();
+        let mut rows = conn.query("SELECT count(*) FROM events", ()).await.unwrap();
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            1
+        );
+    }
+
+    assert!(
+        !files_below(daily.parent().unwrap()).iter().any(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("data.db"))
+        }),
+        "deleting the daily range must remove every database, WAL, and sidecar chunk"
+    );
+}
+
+#[tokio::test]
+async fn bounded_unpartitioned_database_reopens_every_commit() {
+    const LIMIT: u64 = 64 * 1024;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("bounded.db");
+    let path = path.to_str().unwrap();
+    let encryption = EncryptionOpts {
+        hexkey: "b1bbfda4f589dc9daaf004fe21111e00dc00c98237102f5c7002a5669fc76327".to_string(),
+        cipher: "aegis256".to_string(),
+    };
+    let open = || {
+        Builder::new_local(path)
+            .experimental_encryption(true)
+            .with_encryption(encryption.clone())
+            .max_physical_file_size_bytes(LIMIT)
+    };
+
+    {
+        let db = open().build().await.unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "CREATE TABLE events(id INTEGER PRIMARY KEY, payload BLOB)",
+            (),
+        )
+        .await
+        .unwrap();
+        for id in 0..80 {
+            conn.execute(
+                &format!("INSERT INTO events VALUES({id}, zeroblob(2048))"),
+                (),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    let db = open().build().await.unwrap();
+    let conn = db.connect().unwrap();
+    let mut rows = conn.query("SELECT count(*) FROM events", ()).await.unwrap();
+    assert_eq!(
+        rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+        80
+    );
+}
+
+#[tokio::test]
+async fn time_partition_database_reopens_every_commit_before_rollover() {
+    const LIMIT: u64 = 64 * 1024 * 1024;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("partition-control.db");
+    let path = path.to_str().unwrap();
+
+    {
+        let db = Builder::new_local(path)
+            .max_physical_file_size_bytes(LIMIT)
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "CREATE TABLE events(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, payload BLOB) \
+             PARTITION BY (ts)",
+            (),
+        )
+        .await
+        .unwrap();
+        for id in 0..20 {
+            conn.execute(
+                &format!("INSERT INTO events VALUES({id}, {id}, zeroblob(2048))"),
+                (),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    let db = Builder::new_local(path)
+        .max_physical_file_size_bytes(LIMIT)
+        .build()
+        .await
+        .unwrap();
+    let conn = db.connect().unwrap();
+    let mut rows = conn.query("SELECT count(*) FROM events", ()).await.unwrap();
+    assert_eq!(
+        rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+        20
+    );
 }
 
 #[tokio::test]
