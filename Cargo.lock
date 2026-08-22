@@ -6832,6 +6832,7 @@ version = "0.8.0-pre.7"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "rand 0.9.4",
  "rand_chacha 0.9.0",
  "rusqlite",

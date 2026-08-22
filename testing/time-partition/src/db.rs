@@ -6,6 +6,15 @@ use turso_core::{Connection, Database, Numeric, PlatformIO, SqliteDialect, Value
 
 pub const DAY: i64 = turso_core::DAY_MICROS;
 
+pub fn create_work_directory(root: &Path, label: &str) -> Result<tempfile::TempDir> {
+    std::fs::create_dir_all(root)
+        .with_context(|| format!("create readiness work root '{}'", root.display()))?;
+    tempfile::Builder::new()
+        .prefix(&format!("time-partition-{label}-"))
+        .tempdir_in(root)
+        .with_context(|| format!("create readiness work directory in '{}'", root.display()))
+}
+
 pub struct OpenDatabase {
     pub path: PathBuf,
     pub io: Arc<dyn IO>,
@@ -293,4 +302,16 @@ pub fn partition_directory(database_path: &Path) -> PathBuf {
             .expect("database path has a file name")
             .to_string_lossy()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workload_directory_is_created_on_the_requested_filesystem_path() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = create_work_directory(root.path(), "placement").unwrap();
+        assert!(directory.path().starts_with(root.path()));
+    }
 }

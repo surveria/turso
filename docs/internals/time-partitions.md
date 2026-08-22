@@ -99,7 +99,9 @@ The opt-in harness in
 [`testing/time-partition`](../../testing/time-partition/README.md) adds
 deterministic single-file differential checks, exact cursor/retention schedules,
 group-commit and retirement `SIGKILL` matrices, injected failures, and
-configurable recorder soaks. It is kept out of the per-PR test path because the
-qualification profile is intentionally long. Run it against the exact release
-revision and recorder filesystem; its README defines commands, evidence,
-acceptance criteria, and the failure models it does not cover.
+configurable recorder soaks. Its campaign supervisor runs several seeds in a
+detached, resumable worker and publishes heartbeat, free-space, per-attempt, and
+final evidence. It is kept out of the per-PR test path because the qualification
+profile is intentionally long. Run it against the exact release revision and
+recorder filesystem; its README defines commands, monitoring, acceptance
+criteria, and the failure models it does not cover.

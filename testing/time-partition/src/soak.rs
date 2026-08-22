@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,7 +11,7 @@ use turso_core::{Connection, Database, LimboError};
 
 use crate::db::{
     assert_physical_integrity, assert_recorder_invariants, complex_probe, create_recorder_schema,
-    query_i64, OpenDatabase, DAY,
+    create_work_directory, query_i64, OpenDatabase, DAY,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -30,7 +31,7 @@ struct Counters {
     deletions: AtomicU64,
 }
 
-pub fn run(seed: u64, config: Config) -> Result<serde_json::Value> {
+pub fn run(seed: u64, config: Config, work_root: &Path) -> Result<serde_json::Value> {
     ensure!(config.workers > 0, "soak requires at least one worker");
     ensure!(
         config.active_days > 0,
@@ -41,7 +42,7 @@ pub fn run(seed: u64, config: Config) -> Result<serde_json::Value> {
         "retention-days must be greater than zero"
     );
 
-    let directory = tempfile::tempdir()?;
+    let directory = create_work_directory(work_root, "soak")?;
     let path = directory.path().join("recorder-soak.db");
     {
         let database = OpenDatabase::open(&path)?;

@@ -34,18 +34,18 @@ enum ExpectedState {
     DayAbsent,
 }
 
-pub fn run(iterations: u32) -> Result<serde_json::Value> {
+pub fn run(iterations: u32, work_root: &Path) -> Result<serde_json::Value> {
     let mut process_crashes = 0_u64;
     let commit_cases = commit_cases();
     let retirement_cases = retirement_cases();
     for _ in 0..iterations {
         for case in &commit_cases {
-            run_commit_case(*case)
+            run_commit_case(*case, work_root)
                 .with_context(|| format!("commit crash case {}", case_label(*case)))?;
             process_crashes += 1;
         }
         for case in &retirement_cases {
-            run_retirement_case(*case)
+            run_retirement_case(*case, work_root)
                 .with_context(|| format!("retirement crash case {}", case_label(*case)))?;
             process_crashes += 1;
         }
@@ -145,8 +145,8 @@ fn retirement_cases() -> Vec<CrashCase> {
     ]
 }
 
-fn run_commit_case(case: CrashCase) -> Result<()> {
-    let directory = tempfile::tempdir()?;
+fn run_commit_case(case: CrashCase, work_root: &Path) -> Result<()> {
+    let directory = crate::db::create_work_directory(work_root, "crash-commit")?;
     let database_path = directory.path().join("commit.db");
     {
         let database = OpenDatabase::open(&database_path)?;
@@ -190,8 +190,8 @@ fn run_commit_case(case: CrashCase) -> Result<()> {
     Ok(())
 }
 
-fn run_retirement_case(case: CrashCase) -> Result<()> {
-    let directory = tempfile::tempdir()?;
+fn run_retirement_case(case: CrashCase, work_root: &Path) -> Result<()> {
+    let directory = crate::db::create_work_directory(work_root, "crash-retire")?;
     let database_path = directory.path().join("retire.db");
     {
         let database = OpenDatabase::open(&database_path)?;

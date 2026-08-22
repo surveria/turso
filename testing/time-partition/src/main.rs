@@ -1,17 +1,21 @@
+mod campaign;
 mod concurrency;
 mod crash;
 mod db;
 mod differential;
 mod faults;
+mod progress;
 mod report;
 mod soak;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+use progress::ProgressReporter;
 use report::{CheckReport, RunReport};
+use serde::{Deserialize, Serialize};
 
 const DEFAULT_SEED: u64 = 0x5eed_d41f_f11e_2026;
 
@@ -26,18 +30,41 @@ struct Cli {
     #[arg(long, global = true)]
     report: Option<PathBuf>,
 
+    /// Directory whose filesystem receives every temporary workload database.
+    #[arg(long, global = true)]
+    work_root: Option<PathBuf>,
+
+    /// Atomically updated heartbeat and current-check JSON file.
+    #[arg(long, global = true)]
+    progress: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Command,
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum Profile {
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Profile {
     Dev,
     Hour,
 }
 
+impl Profile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dev => "dev",
+            Self::Hour => "hour",
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Manage a resumable multi-seed long-running qualification campaign.
+    Campaign {
+        #[command(subcommand)]
+        command: campaign::CampaignCommand,
+    },
     /// Run the repeatable release gate (all checks plus a configured soak).
     All {
         #[arg(long, value_enum, default_value_t = Profile::Dev)]
@@ -88,6 +115,14 @@ enum Command {
         #[arg(long)]
         participant: Option<usize>,
     },
+    /// Internal detached campaign worker. Do not invoke directly.
+    #[command(hide = true)]
+    CampaignWorker {
+        #[command(flatten)]
+        config: campaign::CampaignArgs,
+        #[arg(long)]
+        resume: bool,
+    },
 }
 
 fn parse_duration(value: &str) -> std::result::Result<Duration, String> {
@@ -110,75 +145,132 @@ fn parse_duration(value: &str) -> std::result::Result<Duration, String> {
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
-    if let Command::CrashChild {
-        kind,
-        database,
-        marker,
-        point,
-        participant,
-    } = &cli.command
-    {
-        return crash::run_child(*kind, database, marker, point, *participant);
+    let Cli {
+        seed,
+        report,
+        work_root,
+        progress,
+        command,
+    } = Cli::parse();
+    match command {
+        Command::CrashChild {
+            kind,
+            database,
+            marker,
+            point,
+            participant,
+        } => crash::run_child(kind, &database, &marker, &point, participant),
+        Command::Campaign { command } => campaign::execute(command, work_root),
+        Command::CampaignWorker { config, resume } => {
+            campaign::run_hidden(config, work_root, resume)
+        }
+        command => run_regular(Cli {
+            seed,
+            report,
+            work_root,
+            progress,
+            command,
+        }),
     }
+}
+
+fn run_regular(cli: Cli) -> Result<()> {
+    let work_root = prepare_work_root(cli.work_root.as_deref())?;
+    let command: Vec<String> = std::env::args().collect();
 
     let started = std::time::Instant::now();
-    let mut run = RunReport::new(cli.seed, std::env::args().collect());
-    match cli.command {
-        Command::All { profile } => run_all(profile, cli.seed, &mut run)?,
+    let mut run = RunReport::new(cli.seed, command.clone(), &work_root);
+    let progress =
+        ProgressReporter::new(cli.progress, cli.seed, command, &run, cli.report.as_deref())?;
+    let checks = match cli.command {
+        Command::All { profile } => run_all(profile, cli.seed, &work_root, &mut run, &progress),
         Command::Differential { steps } => {
-            run.push(run_check("differential", || {
-                differential::run(cli.seed, steps)
-            }));
+            run_and_record("differential", &mut run, &progress, || {
+                differential::run(cli.seed, steps, &work_root)
+            })
         }
         Command::Concurrency { iterations } => {
-            run.push(run_check("concurrency", || concurrency::run(iterations)));
+            run_and_record("concurrency", &mut run, &progress, || {
+                concurrency::run(iterations, &work_root)
+            })
         }
-        Command::Crash { iterations } => {
-            run.push(run_check("crash", || crash::run(iterations)));
-        }
-        Command::Faults { iterations } => {
-            run.push(run_check("faults", || faults::run(iterations)));
-        }
+        Command::Crash { iterations } => run_and_record("crash", &mut run, &progress, || {
+            crash::run(iterations, &work_root)
+        }),
+        Command::Faults { iterations } => run_and_record("faults", &mut run, &progress, || {
+            faults::run(iterations, &work_root)
+        }),
         Command::Soak {
             duration,
             workers,
             active_days,
             retention_days,
-        } => {
-            run.push(run_check("soak", || {
-                soak::run(
-                    cli.seed,
-                    soak::Config {
-                        duration,
-                        workers,
-                        active_days,
-                        retention_days,
-                    },
-                )
-            }));
-        }
+        } => run_and_record("soak", &mut run, &progress, || {
+            soak::run(
+                cli.seed,
+                soak::Config {
+                    duration,
+                    workers,
+                    active_days,
+                    retention_days,
+                },
+                &work_root,
+            )
+        }),
         Command::CrashChild { .. } => unreachable!(),
+        Command::Campaign { .. } | Command::CampaignWorker { .. } => unreachable!(),
+    };
+    if let Err(error) = checks {
+        let message = format!("{error:#}");
+        progress.finish(false, Some(message))?;
+        return Err(error);
     }
     run.finish(started.elapsed());
 
-    let rendered = serde_json::to_string_pretty(&run)?;
+    let rendered = match serde_json::to_string_pretty(&run) {
+        Ok(rendered) => rendered,
+        Err(error) => {
+            progress.finish(false, Some(format!("serialize final report: {error}")))?;
+            return Err(error.into());
+        }
+    };
     println!("{rendered}");
-    if let Some(path) = cli.report {
-        std::fs::write(&path, format!("{rendered}\n"))
-            .with_context(|| format!("write report '{}'", path.display()))?;
+    if let Some(path) = &cli.report {
+        if let Err(error) = std::fs::write(path, format!("{rendered}\n"))
+            .with_context(|| format!("write report '{}'", path.display()))
+        {
+            progress.finish(false, Some(format!("{error:#}")))?;
+            return Err(error);
+        }
     }
     if run.passed() {
+        progress.finish(true, None)?;
         Ok(())
     } else {
-        anyhow::bail!(
+        let error = format!(
             "one or more readiness checks failed; rerun with --seed {}",
             cli.seed
-        )
+        );
+        progress.finish(false, Some(error.clone()))?;
+        anyhow::bail!(error)
     }
 }
 
-fn run_all(profile: Profile, seed: u64, run: &mut RunReport) -> Result<()> {
+fn prepare_work_root(configured: Option<&Path>) -> Result<PathBuf> {
+    let root = configured.map_or_else(std::env::temp_dir, Path::to_path_buf);
+    std::fs::create_dir_all(&root)
+        .with_context(|| format!("create readiness work root '{}'", root.display()))?;
+    root.canonicalize()
+        .with_context(|| format!("canonicalize readiness work root '{}'", root.display()))
+}
+
+fn run_all(
+    profile: Profile,
+    seed: u64,
+    work_root: &Path,
+    run: &mut RunReport,
+    progress: &ProgressReporter,
+) -> Result<()> {
     let (steps, schedules, crash_iterations, fault_iterations, soak_config) = match profile {
         Profile::Dev => (
             1_000,
@@ -206,11 +298,34 @@ fn run_all(profile: Profile, seed: u64, run: &mut RunReport) -> Result<()> {
         ),
     };
 
-    run.push(run_check("differential", || differential::run(seed, steps)));
-    run.push(run_check("concurrency", || concurrency::run(schedules)));
-    run.push(run_check("crash", || crash::run(crash_iterations)));
-    run.push(run_check("faults", || faults::run(fault_iterations)));
-    run.push(run_check("soak", || soak::run(seed, soak_config)));
+    run_and_record("differential", run, progress, || {
+        differential::run(seed, steps, work_root)
+    })?;
+    run_and_record("concurrency", run, progress, || {
+        concurrency::run(schedules, work_root)
+    })?;
+    run_and_record("crash", run, progress, || {
+        crash::run(crash_iterations, work_root)
+    })?;
+    run_and_record("faults", run, progress, || {
+        faults::run(fault_iterations, work_root)
+    })?;
+    run_and_record("soak", run, progress, || {
+        soak::run(seed, soak_config, work_root)
+    })?;
+    Ok(())
+}
+
+fn run_and_record(
+    name: &str,
+    run: &mut RunReport,
+    progress: &ProgressReporter,
+    check: impl FnOnce() -> Result<serde_json::Value>,
+) -> Result<()> {
+    progress.start_check(name)?;
+    let check = run_check(name, check);
+    progress.finish_check(&check)?;
+    run.push(check);
     Ok(())
 }
 

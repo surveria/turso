@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -7,7 +8,7 @@ use turso_core::{CompletionError, LimboError, PartitionTestHook, PartitionTestPo
 
 use crate::db::{assert_physical_integrity, create_recorder_schema, query_i64, OpenDatabase, DAY};
 
-pub fn run(iterations: u32) -> Result<serde_json::Value> {
+pub fn run(iterations: u32, work_root: &Path) -> Result<serde_json::Value> {
     let commit_points = [
         PartitionTestPoint::ParticipantsPrepared,
         PartitionTestPoint::ParticipantDirectoriesSynced,
@@ -24,11 +25,11 @@ pub fn run(iterations: u32) -> Result<serde_json::Value> {
     let mut injected = 0_u64;
     for _ in 0..iterations {
         for point in commit_points {
-            commit_failure(point)?;
+            commit_failure(point, work_root)?;
             injected += 1;
         }
         for (point, expected_present) in retirement_points {
-            retirement_failure(point, expected_present)?;
+            retirement_failure(point, expected_present, work_root)?;
             injected += 1;
         }
     }
@@ -41,8 +42,8 @@ pub fn run(iterations: u32) -> Result<serde_json::Value> {
     }))
 }
 
-fn commit_failure(point: PartitionTestPoint) -> Result<()> {
-    let directory = tempfile::tempdir()?;
+fn commit_failure(point: PartitionTestPoint, work_root: &Path) -> Result<()> {
+    let directory = crate::db::create_work_directory(work_root, "fault-commit")?;
     let path = directory.path().join(format!("commit-{}.db", point.name()));
     {
         let database = OpenDatabase::open(&path)?;
@@ -89,8 +90,12 @@ fn commit_failure(point: PartitionTestPoint) -> Result<()> {
     Ok(())
 }
 
-fn retirement_failure(point: PartitionTestPoint, expected_present: bool) -> Result<()> {
-    let directory = tempfile::tempdir()?;
+fn retirement_failure(
+    point: PartitionTestPoint,
+    expected_present: bool,
+    work_root: &Path,
+) -> Result<()> {
+    let directory = crate::db::create_work_directory(work_root, "fault-retire")?;
     let path = directory.path().join(format!("retire-{}.db", point.name()));
     {
         let database = OpenDatabase::open(&path)?;

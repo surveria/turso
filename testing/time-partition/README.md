@@ -6,8 +6,8 @@ per-PR CI job: the normal integration tests stay fast, while this harness can
 run for an hour or longer on the filesystem used by a recorder.
 
 The harness is a workspace member so `cargo check --workspace` still compiles
-it. It has no Rust `#[test]` entry points, so ordinary `cargo test` commands do
-not start the long checks.
+it. Its Rust unit tests cover only the quick progress and campaign control
+code; ordinary `cargo test` commands never start a workload profile.
 
 ## What it checks
 
@@ -38,7 +38,14 @@ not start the long checks.
 
 All commands print JSON. `--report PATH` also saves the same report, including
 the seed, Git revision, whether the worktree was dirty when the run started,
-elapsed time, counts, and a reproduction command.
+the canonical workload root and filesystem device, elapsed time, counts, and a
+reproduction command. `--progress PATH` publishes an atomic heartbeat every
+five seconds with the current check, elapsed time, PID, and completed checks.
+
+`--work-root PATH` controls where temporary workload databases are created.
+Omitting it uses the system temporary directory and is suitable only for local
+development. Qualification evidence must name a path on the recorder storage
+stack being tested.
 
 ## Commands
 
@@ -47,7 +54,9 @@ Run the short release-candidate gate (normally about one minute after build):
 ```bash
 cargo run -p time-partition-readiness -- \
   --seed 6840356642700009510 \
+  --work-root /mnt/recorder-readiness \
   --report target/time-partition-dev.json \
+  --progress target/time-partition-dev-progress.json \
   all --profile dev
 ```
 
@@ -56,7 +65,9 @@ Run the long host qualification profile:
 ```bash
 cargo run -p time-partition-readiness -- \
   --seed 6840356642700009510 \
+  --work-root /mnt/recorder-readiness \
   --report target/time-partition-hour.json \
+  --progress target/time-partition-hour-progress.json \
   all --profile hour
 ```
 
@@ -74,6 +85,53 @@ cargo run -p time-partition-readiness -- --seed 42 soak \
 Use several unrelated seeds. A failure report is intended to be copied into the
 same command unchanged.
 
+## Long-running campaigns
+
+A campaign runs several fixed seeds sequentially in a detached worker. It
+refuses a dirty worktree by default, holds an OS lock against duplicate workers,
+checks that the Git revision remains unchanged, updates `campaign.json` every
+five seconds, records free space, and stops before crossing `--min-free-gib`.
+Every attempt has its own report, progress snapshot, stdout, and stderr, so a
+failed or interrupted seed never overwrites earlier evidence.
+
+Build once, then start the three-seed hour qualification:
+
+```bash
+cargo build -p time-partition-readiness
+target/debug/time-partition-readiness \
+  --work-root /mnt/recorder-readiness \
+  campaign start \
+  --profile hour \
+  --seeds 6840356642700009510,42,16045690984503098046 \
+  --output-dir testing/time-partition/runs/hour-candidate \
+  --min-free-gib 20
+```
+
+Read one concise status snapshot or follow JSON Lines until completion:
+
+```bash
+target/debug/time-partition-readiness campaign status \
+  --output-dir testing/time-partition/runs/hour-candidate
+
+target/debug/time-partition-readiness campaign status \
+  --output-dir testing/time-partition/runs/hour-candidate \
+  --watch 30s
+```
+
+Cancellation is cooperative: the monitor writes a request, and the worker
+terminates the exact process group it owns before marking the attempt cancelled.
+
+```bash
+target/debug/time-partition-readiness campaign stop \
+  --output-dir testing/time-partition/runs/hour-candidate
+```
+
+Restart the same command with `--resume` after a failed, cancelled, or
+interrupted worker. Successful seeds are preserved and skipped. Resume is
+rejected if the revision, seed list, profile, workload root, or free-space
+threshold differs. `--allow-dirty` exists for development checks only; its
+reports do not satisfy the release criteria below.
+
 ## Release evidence and acceptance criteria
 
 For a recorder release candidate, preserve these artifacts for the exact Git
@@ -82,12 +140,14 @@ revision and target storage/filesystem:
 1. The ordinary Turso test and lint gates pass.
 2. `all --profile dev` passes on every supported build target.
 3. `all --profile hour` passes on the recorder hardware and filesystem for at
-   least three fixed, recorded seeds.
+   least three fixed, recorded seeds. Prefer `campaign start` so the placement,
+   heartbeat, free-space history, and per-attempt evidence are retained.
 4. A separate soak of at least 24 hours passes before first production rollout,
    and again after changes to partition routing, WAL, checkpoint, filesystem I/O,
    transaction, trigger, foreign-key, or cursor code.
 5. Every accepted report names the intended Git revision and has
-   `"git_worktree_dirty": false`; evidence from uncommitted source is only a
+   `"git_worktree_dirty": false`, and its `work_root` resolves to the intended
+   recorder filesystem; evidence from uncommitted source or `/tmp` is only a
    development result.
 6. Every report has `"passed": true`, no worker panic, no exhausted Busy retry,
    no logical differential, and no failed physical integrity check.

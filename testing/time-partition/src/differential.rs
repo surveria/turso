@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
 use rand::{Rng, SeedableRng};
@@ -8,11 +9,11 @@ use turso_core::LimboError;
 
 use crate::db::{
     assert_physical_integrity, assert_recorder_invariants, complex_probe, create_recorder_schema,
-    logical_snapshot, OpenDatabase, DAY,
+    create_work_directory, logical_snapshot, OpenDatabase, DAY,
 };
 
-pub fn run(seed: u64, steps: u64) -> Result<serde_json::Value> {
-    let directory = tempfile::tempdir()?;
+pub fn run(seed: u64, steps: u64, work_root: &Path) -> Result<serde_json::Value> {
+    let directory = create_work_directory(work_root, "differential")?;
     let reference_path = directory.path().join("single-file.db");
     let partitioned_path = directory.path().join("partitioned.db");
     let reference_db = OpenDatabase::open(&reference_path)?;

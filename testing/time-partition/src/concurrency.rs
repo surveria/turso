@@ -1,23 +1,28 @@
+use std::path::Path;
+
 use anyhow::{ensure, Result};
 use serde_json::json;
 use turso_core::{LimboError, Numeric, StepResult, Value};
 
-use crate::db::{assert_physical_integrity, partition_directory, query_i64, OpenDatabase, DAY};
+use crate::db::{
+    assert_physical_integrity, create_work_directory, partition_directory, query_i64, OpenDatabase,
+    DAY,
+};
 
-pub fn run(iterations: u32) -> Result<serde_json::Value> {
+pub fn run(iterations: u32, work_root: &Path) -> Result<serde_json::Value> {
     let mut schedules = 0_u64;
     for iteration in 0..iterations {
-        paused_reader_retention(iteration)?;
+        paused_reader_retention(iteration, work_root)?;
         schedules += 1;
-        paused_returning_retention(iteration)?;
+        paused_returning_retention(iteration, work_root)?;
         schedules += 1;
-        transaction_modes(iteration)?;
+        transaction_modes(iteration, work_root)?;
         schedules += 3;
-        writer_excludes_partial_reads(iteration)?;
+        writer_excludes_partial_reads(iteration, work_root)?;
         schedules += 1;
         #[cfg(unix)]
         {
-            external_remove_with_paused_reader(iteration)?;
+            external_remove_with_paused_reader(iteration, work_root)?;
             schedules += 1;
         }
     }
@@ -34,8 +39,12 @@ pub fn run(iterations: u32) -> Result<serde_json::Value> {
     }))
 }
 
-fn setup(iteration: u32, name: &str) -> Result<(tempfile::TempDir, OpenDatabase)> {
-    let directory = tempfile::tempdir()?;
+fn setup(
+    iteration: u32,
+    name: &str,
+    work_root: &Path,
+) -> Result<(tempfile::TempDir, OpenDatabase)> {
+    let directory = create_work_directory(work_root, name)?;
     let path = directory.path().join(format!("{name}-{iteration}.db"));
     let database = OpenDatabase::open(&path)?;
     let connection = database.connect()?;
@@ -64,8 +73,8 @@ fn setup(iteration: u32, name: &str) -> Result<(tempfile::TempDir, OpenDatabase)
     Ok((directory, database))
 }
 
-fn paused_reader_retention(iteration: u32) -> Result<()> {
-    let (_directory, database) = setup(iteration, "paused-reader")?;
+fn paused_reader_retention(iteration: u32, work_root: &Path) -> Result<()> {
+    let (_directory, database) = setup(iteration, "paused-reader", work_root)?;
     let reader = database.connect()?;
     let maintenance = database.connect()?;
     let mut statement = reader
@@ -119,8 +128,8 @@ fn paused_reader_retention(iteration: u32) -> Result<()> {
     Ok(())
 }
 
-fn paused_returning_retention(iteration: u32) -> Result<()> {
-    let (_directory, database) = setup(iteration, "paused-returning")?;
+fn paused_returning_retention(iteration: u32, work_root: &Path) -> Result<()> {
+    let (_directory, database) = setup(iteration, "paused-returning", work_root)?;
     let writer = database.connect()?;
     let maintenance = database.connect()?;
     let mut statement = writer
@@ -156,12 +165,12 @@ fn paused_returning_retention(iteration: u32) -> Result<()> {
     Ok(())
 }
 
-fn transaction_modes(iteration: u32) -> Result<()> {
+fn transaction_modes(iteration: u32, work_root: &Path) -> Result<()> {
     for (offset, mode) in ["DEFERRED", "IMMEDIATE", "EXCLUSIVE"]
         .into_iter()
         .enumerate()
     {
-        let (_directory, database) = setup(iteration * 10 + offset as u32, "tx-mode")?;
+        let (_directory, database) = setup(iteration * 10 + offset as u32, "tx-mode", work_root)?;
         let transaction = database.connect()?;
         let maintenance = database.connect()?;
         transaction.execute(format!("BEGIN {mode}"))?;
@@ -180,8 +189,8 @@ fn transaction_modes(iteration: u32) -> Result<()> {
     Ok(())
 }
 
-fn writer_excludes_partial_reads(iteration: u32) -> Result<()> {
-    let (_directory, database) = setup(iteration, "writer-reader")?;
+fn writer_excludes_partial_reads(iteration: u32, work_root: &Path) -> Result<()> {
+    let (_directory, database) = setup(iteration, "writer-reader", work_root)?;
     let writer = database.connect()?;
     let reader = database.connect()?;
     writer.execute("BEGIN IMMEDIATE")?;
@@ -203,8 +212,8 @@ fn writer_excludes_partial_reads(iteration: u32) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn external_remove_with_paused_reader(iteration: u32) -> Result<()> {
-    let (_directory, database) = setup(iteration, "external-remove")?;
+fn external_remove_with_paused_reader(iteration: u32, work_root: &Path) -> Result<()> {
+    let (_directory, database) = setup(iteration, "external-remove", work_root)?;
     let reader = database.connect()?;
     let observer = database.connect()?;
     let mut statement = reader
