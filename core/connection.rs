@@ -3940,6 +3940,7 @@ impl Connection {
                         pager: pager.clone(),
                         schema_generation: *schema_generation,
                     });
+                    descriptor.mark_materialized();
                     let handle = self
                         .partition_handles
                         .write()

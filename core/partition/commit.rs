@@ -8,6 +8,8 @@
 //! after a crash. The patch operation is idempotent.
 
 use crate::io::{Completion, File, FileSyncType, OpenFlags, IO};
+#[cfg(feature = "test_helper")]
+use crate::partition::{PartitionTestPoint, SharedPartitionTestHook};
 use crate::storage::pager::{Pager, WalGroupCommitPatch};
 use crate::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -99,6 +101,8 @@ pub(crate) struct LogicalGroupCommit {
     entries: Vec<WalGroupCommitEntry>,
     phase: LogicalCommitPhase,
     decision_durable: bool,
+    #[cfg(feature = "test_helper")]
+    test_hook: Option<SharedPartitionTestHook>,
 }
 
 impl LogicalGroupCommit {
@@ -131,7 +135,14 @@ impl LogicalGroupCommit {
             entries: Vec::new(),
             phase: LogicalCommitPhase::Preparing { index: 0 },
             decision_durable: false,
+            #[cfg(feature = "test_helper")]
+            test_hook: None,
         })
+    }
+
+    #[cfg(feature = "test_helper")]
+    pub(crate) fn set_test_hook(&mut self, hook: Option<SharedPartitionTestHook>) {
+        self.test_hook = hook;
     }
 
     pub(crate) fn step(
@@ -172,6 +183,11 @@ impl LogicalGroupCommit {
                     if self.entries.is_empty() {
                         self.phase = LogicalCommitPhase::FinishingPagers { index: 0 };
                     } else {
+                        #[cfg(feature = "test_helper")]
+                        reach_test_point(
+                            &self.test_hook,
+                            PartitionTestPoint::ParticipantsPrepared,
+                        )?;
                         tracing::debug!(
                             participant_count = self.pagers.len(),
                             patch_count = self.entries.len(),
@@ -225,9 +241,19 @@ impl LogicalGroupCommit {
                         }
                         continue;
                     }
-                    self.phase = LogicalCommitPhase::PersistingManifest {
-                        writer: ManifestWriter::new(&self.database_path, &self.entries)?,
+                    #[cfg(feature = "test_helper")]
+                    reach_test_point(
+                        &self.test_hook,
+                        PartitionTestPoint::ParticipantDirectoriesSynced,
+                    )?;
+                    let writer = ManifestWriter::new(&self.database_path, &self.entries)?;
+                    #[cfg(feature = "test_helper")]
+                    let writer = {
+                        let mut writer = writer;
+                        writer.set_test_hook(self.test_hook.clone());
+                        writer
                     };
+                    self.phase = LogicalCommitPhase::PersistingManifest { writer };
                 }
                 LogicalCommitPhase::PersistingManifest { writer } => {
                     let result = match writer.step(io, sync_type) {
@@ -266,7 +292,23 @@ impl LogicalGroupCommit {
                             Ok(IOResult::IO(completion)) => {
                                 return Ok(IOResult::IO(completion));
                             }
-                            Ok(IOResult::Done(())) => *index += 1,
+                            Ok(IOResult::Done(())) => {
+                                #[cfg(feature = "test_helper")]
+                                let finished = *index;
+                                *index += 1;
+                                #[cfg(feature = "test_helper")]
+                                if let Err(error) = reach_test_point(
+                                    &self.test_hook,
+                                    PartitionTestPoint::ParticipantFinished { index: finished },
+                                ) {
+                                    if self.decision_durable {
+                                        panic!(
+                                            "logical group commit decision is durable but its test hook failed: {error}"
+                                        );
+                                    }
+                                    return Err(error);
+                                }
+                            }
                             Err(error) if self.decision_durable => {
                                 panic!(
                                     "logical group commit decision is durable but participant finalization failed: {error}"
@@ -276,9 +318,14 @@ impl LogicalGroupCommit {
                         }
                     }
                     if self.decision_durable {
-                        self.phase = LogicalCommitPhase::ClearingManifest {
-                            clearer: ManifestClearer::new(&self.database_path),
+                        let clearer = ManifestClearer::new(&self.database_path);
+                        #[cfg(feature = "test_helper")]
+                        let clearer = {
+                            let mut clearer = clearer;
+                            clearer.set_test_hook(self.test_hook.clone());
+                            clearer
                         };
+                        self.phase = LogicalCommitPhase::ClearingManifest { clearer };
                     } else {
                         self.phase = LogicalCommitPhase::Done;
                     }
@@ -496,6 +543,17 @@ fn io_pending(completion: Completion) -> IOResult<()> {
     IOResult::IO(crate::types::IOCompletions(completion))
 }
 
+#[cfg(feature = "test_helper")]
+fn reach_test_point(
+    hook: &Option<SharedPartitionTestHook>,
+    point: PartitionTestPoint,
+) -> Result<()> {
+    if let Some(hook) = hook {
+        hook.at_point(point)?;
+    }
+    Ok(())
+}
+
 enum ManifestWritePhase {
     Start,
     Writing {
@@ -518,6 +576,8 @@ pub(crate) struct ManifestWriter {
     bytes: Arc<Buffer>,
     published: bool,
     phase: ManifestWritePhase,
+    #[cfg(feature = "test_helper")]
+    test_hook: Option<SharedPartitionTestHook>,
 }
 
 impl std::fmt::Debug for ManifestWriter {
@@ -538,7 +598,14 @@ impl ManifestWriter {
             bytes: encode_manifest(entries)?,
             published: false,
             phase: ManifestWritePhase::Start,
+            #[cfg(feature = "test_helper")]
+            test_hook: None,
         })
+    }
+
+    #[cfg(feature = "test_helper")]
+    fn set_test_hook(&mut self, hook: Option<SharedPartitionTestHook>) {
+        self.test_hook = hook;
     }
 
     pub(crate) fn step(
@@ -597,6 +664,8 @@ impl ManifestWriter {
                             "write partition commit manifest",
                         ));
                     }
+                    #[cfg(feature = "test_helper")]
+                    reach_test_point(&self.test_hook, PartitionTestPoint::ManifestWritten)?;
                     let completion = file.sync(Completion::new_sync(|_| {}), sync_type)?;
                     self.phase = ManifestWritePhase::Syncing {
                         completion: completion.clone(),
@@ -615,8 +684,12 @@ impl ManifestWriter {
                             "sync partition commit manifest",
                         ));
                     }
+                    #[cfg(feature = "test_helper")]
+                    reach_test_point(&self.test_hook, PartitionTestPoint::ManifestSynced)?;
                     io.rename_file(&self.temp_path, &self.path)?;
                     self.published = true;
+                    #[cfg(feature = "test_helper")]
+                    reach_test_point(&self.test_hook, PartitionTestPoint::DecisionPublished)?;
                     let completion = io.sync_parent_directory(
                         &self.path,
                         Completion::new_sync(|_| {}),
@@ -639,6 +712,8 @@ impl ManifestWriter {
                             "sync partition commit manifest directory",
                         ));
                     }
+                    #[cfg(feature = "test_helper")]
+                    reach_test_point(&self.test_hook, PartitionTestPoint::DecisionDurable)?;
                     self.phase = ManifestWritePhase::Done;
                 }
                 ManifestWritePhase::Done => return Ok(IOResult::Done(())),
@@ -669,6 +744,8 @@ enum ManifestClearPhase {
 pub(crate) struct ManifestClearer {
     path: String,
     phase: ManifestClearPhase,
+    #[cfg(feature = "test_helper")]
+    test_hook: Option<SharedPartitionTestHook>,
 }
 
 impl std::fmt::Debug for ManifestClearer {
@@ -684,7 +761,14 @@ impl ManifestClearer {
         Self {
             path: manifest_path(database_path),
             phase: ManifestClearPhase::Start,
+            #[cfg(feature = "test_helper")]
+            test_hook: None,
         }
+    }
+
+    #[cfg(feature = "test_helper")]
+    fn set_test_hook(&mut self, hook: Option<SharedPartitionTestHook>) {
+        self.test_hook = hook;
     }
 
     pub(crate) fn step(
@@ -715,6 +799,8 @@ impl ManifestClearer {
                             "clear partition commit manifest",
                         ));
                     }
+                    #[cfg(feature = "test_helper")]
+                    reach_test_point(&self.test_hook, PartitionTestPoint::ManifestCleared)?;
                     let completion = file.sync(Completion::new_sync(|_| {}), sync_type)?;
                     self.phase = ManifestClearPhase::Syncing {
                         completion: completion.clone(),
@@ -733,6 +819,8 @@ impl ManifestClearer {
                             "sync cleared partition manifest",
                         ));
                     }
+                    #[cfg(feature = "test_helper")]
+                    reach_test_point(&self.test_hook, PartitionTestPoint::ManifestClearDurable)?;
                     self.phase = ManifestClearPhase::Done;
                 }
                 ManifestClearPhase::Done => return Ok(IOResult::Done(())),

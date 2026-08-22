@@ -2416,12 +2416,17 @@ impl Program {
                     pager: pager.clone(),
                 });
             }
-            program_state.commit_state = CommitState::CommittingPartitions {
-                state: crate::partition::commit::LogicalGroupCommit::new(
-                    &connection.db.path,
-                    participants,
-                )?,
+            let state = crate::partition::commit::LogicalGroupCommit::new(
+                &connection.db.path,
+                participants,
+            )?;
+            #[cfg(feature = "test_helper")]
+            let state = {
+                let mut state = state;
+                state.set_test_hook(connection.db.partition_test_hook());
+                state
             };
+            program_state.commit_state = CommitState::CommittingPartitions { state };
         }
 
         let result = {

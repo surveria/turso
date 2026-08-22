@@ -92,3 +92,14 @@ recovery accepts only the explicitly configured main WAL and date-named WALs in
 that directory, so an untrusted manifest cannot redirect recovery writes to an
 unrelated file. The entire directory is reserved for the partition engine;
 attempting to expose one of its files through SQL `ATTACH` is rejected.
+
+## Production-readiness checks
+
+The opt-in harness in
+[`testing/time-partition`](../../testing/time-partition/README.md) adds
+deterministic single-file differential checks, exact cursor/retention schedules,
+group-commit and retirement `SIGKILL` matrices, injected failures, and
+configurable recorder soaks. It is kept out of the per-PR test path because the
+qualification profile is intentionally long. Run it against the exact release
+revision and recorder filesystem; its README defines commands, evidence,
+acceptance criteria, and the failure models it does not cover.

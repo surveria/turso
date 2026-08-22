@@ -568,6 +568,10 @@ pub struct Database<A: alloc::ConcurrentAllocator = alloc::DynAllocator> {
     /// Weak connection registry used only to close daily-file handles before a
     /// partition is physically removed. It does not keep connections alive.
     pub(crate) partition_connections: Mutex<Vec<Weak<Connection>>>,
+    /// Exact crash and failure boundaries used by the standalone readiness
+    /// harness. This field does not exist in production builds.
+    #[cfg(feature = "test_helper")]
+    pub(crate) partition_test_hook: RwLock<Option<crate::partition::SharedPartitionTestHook>>,
 }
 
 // SAFETY: This needs to be audited for thread safety.
@@ -716,6 +720,8 @@ impl Database {
             partition_catalog,
             partition_access: Arc::new(crate::partition::PartitionAccess::default()),
             partition_connections: Mutex::new(Vec::new()),
+            #[cfg(feature = "test_helper")]
+            partition_test_hook: RwLock::new(None),
 
             durable_storage: None,
         };
@@ -3253,6 +3259,32 @@ impl Database {
             .collect())
     }
 
+    /// Install or remove the exact-boundary hook used by the standalone
+    /// native-partition readiness harness.
+    #[cfg(feature = "test_helper")]
+    pub fn set_partition_test_hook(
+        &self,
+        hook: Option<Arc<dyn crate::partition::PartitionTestHook>>,
+    ) {
+        *self.partition_test_hook.write() = hook;
+    }
+
+    #[cfg(feature = "test_helper")]
+    pub(crate) fn partition_test_hook(&self) -> Option<crate::partition::SharedPartitionTestHook> {
+        self.partition_test_hook.read().clone()
+    }
+
+    #[cfg(feature = "test_helper")]
+    fn reach_partition_test_point(
+        &self,
+        point: crate::partition::PartitionTestPoint,
+    ) -> Result<()> {
+        if let Some(hook) = self.partition_test_hook() {
+            hook.at_point(point)?;
+        }
+        Ok(())
+    }
+
     /// Remove the UTC-day file containing `timestamp_micros`.
     ///
     /// The first call hides the day from new transactions. If an older
@@ -3266,6 +3298,8 @@ impl Database {
         let descriptor = self
             .partition_catalog
             .begin_retire_timestamp(timestamp_micros)?;
+        #[cfg(feature = "test_helper")]
+        self.reach_partition_test_point(crate::partition::PartitionTestPoint::PartitionHidden)?;
         if descriptor.lease_count() != 0 {
             return Err(LimboError::Busy);
         }
@@ -3340,16 +3374,26 @@ impl Database {
             ))) => {}
             Err(error) => return Err(error),
         }
+        #[cfg(feature = "test_helper")]
+        self.reach_partition_test_point(crate::partition::PartitionTestPoint::PartitionRenamed)?;
         let retirement_sync = self.io.sync_parent_directory(
             path,
             Completion::new_sync(|_| {}),
             io::FileSyncType::Fsync,
         )?;
         self.io.wait_for_completion(retirement_sync)?;
+        #[cfg(feature = "test_helper")]
+        self.reach_partition_test_point(
+            crate::partition::PartitionTestPoint::PartitionRetirementDurable,
+        )?;
 
         remove_if_present(&format!("{path}-wal"))?;
         remove_if_present(&format!("{path}-shm"))?;
         remove_if_present(&retired_path)?;
+        #[cfg(feature = "test_helper")]
+        self.reach_partition_test_point(
+            crate::partition::PartitionTestPoint::PartitionFilesRemoved,
+        )?;
         let directory_sync = self.io.sync_parent_directory(
             path,
             Completion::new_sync(|_| {}),
@@ -3359,6 +3403,10 @@ impl Database {
 
         self.partition_catalog
             .finish_retire(descriptor.range().start)?;
+        #[cfg(feature = "test_helper")]
+        self.reach_partition_test_point(
+            crate::partition::PartitionTestPoint::PartitionRetirementFinished,
+        )?;
         Ok(descriptor.range())
     }
 

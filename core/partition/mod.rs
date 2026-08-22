@@ -7,12 +7,18 @@
 
 pub(crate) mod commit;
 mod cursor;
+#[cfg(feature = "test_helper")]
+mod test_hooks;
 
 pub(crate) use cursor::PartitionedCursor;
+#[cfg(feature = "test_helper")]
+pub(crate) use test_hooks::SharedPartitionTestHook;
+#[cfg(feature = "test_helper")]
+pub use test_hooks::{PartitionTestHook, PartitionTestPoint};
 
 use crate::schema::{BTreeTable, Index, Schema, Table};
 use crate::sync::{
-    atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
     Arc, RwLock,
 };
 use crate::util::{normalize_ident, quote_identifier, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX};
@@ -397,15 +403,20 @@ pub(crate) struct PartitionDescriptor {
     path: PathBuf,
     lifecycle: AtomicU8,
     leases: AtomicUsize,
+    /// False between catalog routing and creation of a brand-new daily file.
+    /// A concurrent directory scan must not mistake that short window for an
+    /// external deletion.
+    materialized: AtomicBool,
 }
 
 impl PartitionDescriptor {
-    fn new(range: PartitionRange, path: PathBuf) -> Self {
+    fn new(range: PartitionRange, path: PathBuf, materialized: bool) -> Self {
         Self {
             range,
             path,
             lifecycle: AtomicU8::new(PartitionLifecycle::Active as u8),
             leases: AtomicUsize::new(0),
+            materialized: AtomicBool::new(materialized),
         }
     }
 
@@ -423,6 +434,14 @@ impl PartitionDescriptor {
 
     pub(crate) fn lease_count(&self) -> usize {
         self.leases.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_materialized(&self) {
+        self.materialized.store(true, Ordering::Release);
+    }
+
+    fn was_materialized(&self) -> bool {
+        self.materialized.load(Ordering::Acquire)
     }
 
     pub(crate) fn acquire(self: &Arc<Self>) -> Option<PartitionLease> {
@@ -877,6 +896,7 @@ impl PartitionCatalog {
         let mut state = self.state.write();
         for &start in &discovered {
             if let Some(existing) = state.partitions.get(&start) {
+                existing.mark_materialized();
                 if !existing.is_retiring() || existing.lease_count() != 0 {
                     continue;
                 }
@@ -894,7 +914,7 @@ impl PartitionCatalog {
             let path = state.config.path_for_range(range)?;
             state
                 .partitions
-                .insert(start, Arc::new(PartitionDescriptor::new(range, path)));
+                .insert(start, Arc::new(PartitionDescriptor::new(range, path, true)));
             changed = true;
         }
 
@@ -910,6 +930,9 @@ impl PartitionCatalog {
                 .get(&start)
                 .expect("missing descriptor was collected from this map")
                 .clone();
+            if !descriptor.was_materialized() {
+                continue;
+            }
             if !descriptor.is_retiring() {
                 descriptor.retire()?;
                 changed = true;
@@ -967,7 +990,7 @@ impl PartitionCatalog {
             }
             return Ok(existing.clone());
         }
-        let descriptor = Arc::new(PartitionDescriptor::new(range, path));
+        let descriptor = Arc::new(PartitionDescriptor::new(range, path, false));
         state.partitions.insert(range.start, descriptor.clone());
         drop(state);
         self.generation.fetch_add(1, Ordering::AcqRel);
@@ -1105,5 +1128,23 @@ mod tests {
 
         drop(lease);
         catalog.finish_retire(descriptor.range().start).unwrap();
+    }
+
+    #[test]
+    fn directory_scan_does_not_remove_a_day_while_its_file_is_being_created() {
+        let directory = tempfile::tempdir().unwrap();
+        let catalog = PartitionCatalog::new(TimePartitionConfig::daily(directory.path())).unwrap();
+        catalog.register_table(table("events", 1)).unwrap();
+        let descriptor = catalog.resolve(1).unwrap();
+
+        catalog.rescan_files().unwrap();
+        assert!(Arc::ptr_eq(
+            &catalog.descriptor(descriptor.range().start).unwrap(),
+            &descriptor
+        ));
+
+        descriptor.mark_materialized();
+        catalog.rescan_files().unwrap();
+        assert!(catalog.descriptor(descriptor.range().start).is_none());
     }
 }

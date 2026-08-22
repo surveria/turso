@@ -150,6 +150,8 @@ pub use io::{
 };
 pub use numeric::{nonnan::NonNan, Numeric};
 pub use partition::{PartitionRange, DAY_MICROS};
+#[cfg(feature = "test_helper")]
+pub use partition::{PartitionTestHook, PartitionTestPoint};
 pub use statement::{ColumnTypeInfo, ColumnTypeKind, Statement, StatementStatusCounter};
 pub use storage::{
     buffer_pool::BufferPool,

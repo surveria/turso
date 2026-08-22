@@ -6827,6 +6827,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "time-partition-readiness"
+version = "0.8.0-pre.7"
+dependencies = [
+ "anyhow",
+ "clap",
+ "rand 0.9.4",
+ "rand_chacha 0.9.0",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "turso_core",
+]
+
+[[package]]
 name = "tinystr"
 version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
