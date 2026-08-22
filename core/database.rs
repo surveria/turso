@@ -216,6 +216,9 @@ pub struct OpenOptions {
     db_opts: DatabaseOpts,
     encryption: Option<EncryptionOpts>,
     page_codec: Option<Arc<dyn PageCodec>>,
+    /// Root and relative template used to validate time-partition WAL paths
+    /// before crash recovery writes to them.
+    time_partition_paths: Option<(std::path::PathBuf, String)>,
     durable_storage: Option<Arc<dyn crate::mvcc::persistent_storage::DurableStorage>>,
     allocator: alloc::DynAllocator,
     /// SQL dialect the database is opened with. The dialect is fixed at open
@@ -235,6 +238,7 @@ impl OpenOptions {
             db_opts: DatabaseOpts::default(),
             encryption: None,
             page_codec: None,
+            time_partition_paths: None,
             durable_storage: None,
             allocator: alloc::DynAllocator::default(),
             dialect,
@@ -266,6 +270,16 @@ impl OpenOptions {
 
     pub fn encryption(mut self, encryption: impl Into<Option<EncryptionOpts>>) -> Self {
         self.encryption = encryption.into();
+        self
+    }
+
+    /// Configure time-partition paths before database-open crash recovery.
+    pub fn time_partition_paths(
+        mut self,
+        directory: impl Into<std::path::PathBuf>,
+        path_template: impl Into<String>,
+    ) -> Self {
+        self.time_partition_paths = Some((directory.into(), path_template.into()));
         self
     }
 
@@ -948,6 +962,30 @@ impl Database {
         Ok(())
     }
 
+    fn check_registry_time_partition_paths(
+        db: &Database,
+        database_path: &str,
+        requested: Option<&(std::path::PathBuf, String)>,
+    ) -> Result<()> {
+        let requested = requested.cloned().unwrap_or_else(|| {
+            (
+                std::path::PathBuf::from(format!("{database_path}.partitions")),
+                crate::partition::DEFAULT_PARTITION_PATH_TEMPLATE.to_string(),
+            )
+        });
+        let configured = db.time_partition_path_configuration();
+        if configured != requested {
+            return Err(LimboError::InvalidArgument(format!(
+                "database is already open with time partition paths ('{}', '{}'); requested ('{}', '{}')",
+                configured.0.display(),
+                configured.1,
+                requested.0.display(),
+                requested.1
+            )));
+        }
+        Ok(())
+    }
+
     /// Look up a database in the process-wide registry by file identity.
     /// Returns the cached Database if found, with encryption validation.
     /// This avoids opening a file (and acquiring a file lock) when the
@@ -957,6 +995,8 @@ impl Database {
         encryption_opts: &Option<EncryptionOpts>,
         dialect: &dyn Dialect,
         page_codec: Option<&dyn PageCodec>,
+        max_physical_file_size: Option<u64>,
+        time_partition_paths: Option<&(std::path::PathBuf, String)>,
     ) -> Result<Option<Arc<Database>>> {
         if is_memory_like(path) {
             return Ok(None);
@@ -985,7 +1025,16 @@ impl Database {
         }
         db.validate_page_codec(page_codec)?;
 
+        if db.io.max_physical_file_size() != max_physical_file_size {
+            return Err(LimboError::InvalidArgument(format!(
+                "database is already open with maximum physical file size {:?}; requested {:?}",
+                db.io.max_physical_file_size(),
+                max_physical_file_size
+            )));
+        }
+
         Self::check_registry_dialect(&db, dialect)?;
+        Self::check_registry_time_partition_paths(&db, path, time_partition_paths)?;
 
         Ok(Some(db))
     }
@@ -1052,6 +1101,8 @@ impl Database {
                 &options.encryption,
                 options.dialect.as_ref(),
                 options.page_codec.as_deref(),
+                io.max_physical_file_size(),
+                options.time_partition_paths.as_ref(),
             )? {
                 if options.durable_storage.is_some() && db.durable_storage.is_none() {
                     return Err(LimboError::InvalidArgument(
@@ -1217,7 +1268,19 @@ impl Database {
                                 ));
                             }
                             db.validate_page_codec(options.page_codec.as_deref())?;
+                            if db.io.max_physical_file_size() != io.max_physical_file_size() {
+                                return Err(LimboError::InvalidArgument(format!(
+                                    "database is already open with maximum physical file size {:?}; requested {:?}",
+                                    db.io.max_physical_file_size(),
+                                    io.max_physical_file_size()
+                                )));
+                            }
                             Self::check_registry_dialect(&db, options.dialect.as_ref())?;
+                            Self::check_registry_time_partition_paths(
+                                &db,
+                                path,
+                                options.time_partition_paths.as_ref(),
+                            )?;
                             return Ok(IOResult::Done(db));
                         }
                         // Weak ref expired — treat as absent, fall through to insert Opening.
@@ -1255,6 +1318,7 @@ impl Database {
             options.page_codec.clone(),
             options.allocator.clone(),
             options.dialect.clone(),
+            options.time_partition_paths.clone(),
         );
 
         match &result {
@@ -1331,6 +1395,7 @@ impl Database {
             options.page_codec.clone(),
             options.allocator.clone(),
             options.dialect.clone(),
+            options.time_partition_paths.clone(),
         )
     }
 
@@ -1351,6 +1416,7 @@ impl Database {
         page_codec: Option<Arc<dyn PageCodec>>,
         allocator: alloc::DynAllocator,
         dialect: Arc<dyn Dialect>,
+        time_partition_paths: Option<(std::path::PathBuf, String)>,
     ) -> Result<IOResult<Arc<Database>>> {
         Self::validate_external_page_codec_options(opts, page_codec.is_some())?;
         if encryption_opts.is_some() && page_codec.is_some() {
@@ -1371,6 +1437,7 @@ impl Database {
             page_codec,
             allocator,
             dialect,
+            time_partition_paths,
         );
         if result.is_err() {
             let _ = state.schema_guard.take();
@@ -1392,6 +1459,7 @@ impl Database {
         page_codec: Option<Arc<dyn PageCodec>>,
         allocator: alloc::DynAllocator,
         dialect: Arc<dyn Dialect>,
+        time_partition_paths: Option<(std::path::PathBuf, String)>,
     ) -> Result<IOResult<Arc<Database>>> {
         loop {
             tracing::debug!("do_open_async_internal: state.phase={:?}", state.phase);
@@ -1421,7 +1489,11 @@ impl Database {
                         page_codec.as_deref().map(PageCodec::codec_id),
                         dialect.clone(),
                     )?;
+                    if let Some((directory, path_template)) = &time_partition_paths {
+                        db.configure_time_partition_paths(directory.clone(), path_template)?;
+                    }
                     db.durable_storage.clone_from(&durable_storage);
+                    let partition_recovery_paths = db.partition_catalog.recovery_paths();
 
                     // Header validation + WAL recovery runs as a sub state
                     // machine in the ValidatingHeader phase so it can yield
@@ -1436,6 +1508,7 @@ impl Database {
                                 path,
                                 wal_path,
                                 flags.contains(OpenFlags::ReadOnly),
+                                partition_recovery_paths,
                             ));
                         state.phase = OpenDbAsyncPhase::RecoveringPartitionCommit;
                     } else {
@@ -3274,6 +3347,32 @@ impl Database {
         self.partition_catalog.set_interval_micros(interval_micros)
     }
 
+    /// Configure the root directory and relative path mask used for physical
+    /// time-range databases. This must run before any range file is loaded.
+    ///
+    /// A production-friendly mask is
+    /// `{date}/camera-17/data{range_suffix}.db`: daily files retain the short
+    /// `data.db` name, while smaller intervals get exact range boundaries.
+    /// `{timestamp}/camera-17/data-{range_duration}.db` instead uses signed
+    /// Unix seconds and a compact duration such as `15m`, `2h`, or `1d`.
+    pub fn configure_time_partition_paths(
+        &self,
+        directory: impl Into<std::path::PathBuf>,
+        path_template: &str,
+    ) -> Result<()> {
+        let _guard = self
+            .partition_access
+            .try_acquire(true)
+            .ok_or(LimboError::Busy)?;
+        self.partition_catalog
+            .configure_paths(directory, path_template)
+    }
+
+    /// Return the current physical time-partition root and relative path mask.
+    pub fn time_partition_path_configuration(&self) -> (std::path::PathBuf, String) {
+        self.partition_catalog.path_configuration()
+    }
+
     /// Install or remove the exact-boundary hook used by the standalone
     /// native-partition readiness harness.
     #[cfg(feature = "test_helper")]
@@ -3393,14 +3492,26 @@ impl Database {
         let path = descriptor.path().to_str().ok_or_else(|| {
             LimboError::InvalidArgument("time partition path is not valid UTF-8".to_string())
         })?;
-        let retired_path = format!("{path}.retired");
+        let sidecar_path = crate::partition::partition_sidecar_path(descriptor.path());
+        let sidecar_path = sidecar_path.to_str().ok_or_else(|| {
+            LimboError::InvalidArgument(
+                "time partition sidecar path is not valid UTF-8".to_string(),
+            )
+        })?;
+        let retirement_source = if descriptor.has_sidecar() {
+            sidecar_path
+        } else {
+            path
+        };
+        let retired_path = format!("{retirement_source}.retired");
 
-        // Renaming the database file is the durable deletion decision. The
-        // catalog scanner never treats `.retired` files as live partitions, so
-        // a crash after the directory sync cannot resurrect an old checkpoint
-        // even when the old WAL has not yet been removed.
+        // Renaming the discovery sidecar is the durable deletion decision for
+        // configurable paths. Legacy partitions rename the database itself.
+        // The scanner never treats `.retired` entries as live, so a crash after
+        // the directory sync cannot resurrect a checkpoint while its database
+        // or WAL chunks are still being removed.
         remove_if_present(&retired_path)?;
-        match self.io.rename_file(path, &retired_path) {
+        match self.io.rename_file(retirement_source, &retired_path) {
             Ok(()) => {}
             Err(LimboError::CompletionError(CompletionError::IOError(
                 std::io::ErrorKind::NotFound,
@@ -3411,7 +3522,7 @@ impl Database {
         #[cfg(feature = "test_helper")]
         self.reach_partition_test_point(crate::partition::PartitionTestPoint::PartitionRenamed)?;
         let retirement_sync = self.io.sync_parent_directory(
-            path,
+            retirement_source,
             Completion::new_sync(|_| {}),
             io::FileSyncType::Fsync,
         )?;
@@ -3421,7 +3532,13 @@ impl Database {
             crate::partition::PartitionTestPoint::PartitionRetirementDurable,
         )?;
 
-        remove_if_present(&format!("{path}-wal"))?;
+        if descriptor.has_sidecar() {
+            remove_if_present(path)?;
+        }
+        crate::partition::remove_file_family_blocking(std::path::Path::new(path))?;
+        let wal_path = format!("{path}-wal");
+        remove_if_present(&wal_path)?;
+        crate::partition::remove_file_family_blocking(std::path::Path::new(&wal_path))?;
         remove_if_present(&format!("{path}-shm"))?;
         remove_if_present(&retired_path)?;
         #[cfg(feature = "test_helper")]
@@ -3616,6 +3733,37 @@ mod database_tests {
 
         assert!(io.file_id(&path).is_ok());
         assert!(std::fs::metadata(&path).is_err());
+    }
+
+    #[cfg(feature = "fs")]
+    #[test]
+    fn open_installs_partition_paths_before_recovery_and_registry_reuse() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("main.db");
+        let archive = temp.path().join("archive");
+        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+        let db = Database::open(
+            io.clone(),
+            path.to_str().unwrap(),
+            OpenOptions::new(Arc::new(SqliteDialect))
+                .time_partition_paths(archive.clone(), "{date}/plugin-a/data{range_suffix}.db"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            db.time_partition_path_configuration(),
+            (
+                archive.clone(),
+                "{date}/plugin-a/data{range_suffix}.db".to_string(),
+            )
+        );
+        let mismatch = Database::open(
+            io,
+            path.to_str().unwrap(),
+            OpenOptions::new(Arc::new(SqliteDialect))
+                .time_partition_paths(archive, "{date}/plugin-b/data{range_suffix}.db"),
+        );
+        assert!(matches!(mismatch, Err(LimboError::InvalidArgument(_))));
     }
 
     #[derive(Debug)]

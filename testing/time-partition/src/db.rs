@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
-use turso_core::{Connection, Database, Numeric, PlatformIO, SqliteDialect, Value, IO};
+use turso_core::{
+    Connection, Database, Numeric, OpenOptions, PlatformIO, SqliteDialect, Value, IO,
+};
 
 pub const DAY: i64 = turso_core::DAY_MICROS;
 
@@ -23,11 +25,27 @@ pub struct OpenDatabase {
 
 impl OpenDatabase {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_options(path, OpenOptions::new(Arc::new(SqliteDialect)))
+    }
+
+    pub fn open_with_partition_paths(
+        path: &Path,
+        directory: &Path,
+        path_template: &str,
+    ) -> Result<Self> {
+        Self::open_with_options(
+            path,
+            OpenOptions::new(Arc::new(SqliteDialect))
+                .time_partition_paths(directory, path_template),
+        )
+    }
+
+    fn open_with_options(path: &Path, options: OpenOptions) -> Result<Self> {
         let io: Arc<dyn IO> = Arc::new(PlatformIO::new()?);
         let path_text = path
             .to_str()
             .with_context(|| format!("database path '{}' is not UTF-8", path.display()))?;
-        let database = Database::open_file(io.clone(), path_text, Arc::new(SqliteDialect))?;
+        let database = Database::open(io.clone(), path_text, options)?;
         Ok(Self {
             path: path.to_path_buf(),
             io,
@@ -256,15 +274,28 @@ pub fn assert_recorder_invariants(conn: &Arc<Connection>) -> Result<()> {
 }
 
 pub fn assert_physical_integrity(database_path: &Path) -> Result<usize> {
+    assert_physical_integrity_in(database_path, &partition_directory(database_path))
+}
+
+pub fn assert_physical_integrity_in(database_path: &Path, partition_root: &Path) -> Result<usize> {
     let mut paths = vec![database_path.to_path_buf()];
-    let partition_dir = partition_directory(database_path);
-    if partition_dir.exists() {
-        for entry in std::fs::read_dir(&partition_dir)
-            .with_context(|| format!("read '{}'", partition_dir.display()))?
+    let mut directories = vec![partition_root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        if !directory.exists() {
+            continue;
+        }
+        for entry in std::fs::read_dir(&directory)
+            .with_context(|| format!("read '{}'", directory.display()))?
         {
-            let path = entry?.path();
-            if path.extension().is_some_and(|extension| extension == "db") {
-                paths.push(path);
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                directories.push(entry.path());
+            } else if entry
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "db")
+            {
+                paths.push(entry.path());
             }
         }
     }

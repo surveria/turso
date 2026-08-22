@@ -18,11 +18,14 @@ use crate::sync::{
 use crate::{Buffer, CompletionError, IOResult, LimboError, Result};
 use std::path::{Path, PathBuf};
 
+use super::{PartitionRange, PartitionRecoveryPaths};
+
 const MANIFEST_MAGIC: [u8; 8] = *b"TRSOPTC1";
-const MANIFEST_VERSION: u32 = 1;
+const LEGACY_MANIFEST_VERSION: u32 = 1;
+const MANIFEST_VERSION: u32 = 2;
 const MANIFEST_END_MAGIC: u32 = 0x3154_4350;
 const MANIFEST_HEADER_SIZE: usize = 16;
-const MANIFEST_ENTRY_HEADER_SIZE: usize = 16;
+const MANIFEST_ENTRY_HEADER_SIZE: usize = 32;
 const MANIFEST_FOOTER_SIZE: usize = 8;
 const MAX_MANIFEST_SIZE: u64 = 512 * 1024 * 1024;
 const MAX_MANIFEST_ENTRIES: usize = 1_000_000;
@@ -52,12 +55,14 @@ fn remove_if_present(io: &Arc<dyn IO>, path: &str) -> Result<()> {
 #[derive(Clone, Debug)]
 pub(crate) struct WalGroupCommitEntry {
     pub wal_path: String,
+    pub range: Option<PartitionRange>,
     pub patch: WalGroupCommitPatch,
 }
 
 #[derive(Clone)]
 pub(crate) struct GroupCommitPager {
     pub wal_path: String,
+    pub range: Option<PartitionRange>,
     pub pager: Arc<Pager>,
 }
 
@@ -65,6 +70,7 @@ impl std::fmt::Debug for GroupCommitPager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GroupCommitPager")
             .field("wal_path", &self.wal_path)
+            .field("range", &self.range)
             .finish_non_exhaustive()
     }
 }
@@ -173,6 +179,7 @@ impl LogicalGroupCommit {
                                 if let Some(patch) = patch {
                                     self.entries.push(WalGroupCommitEntry {
                                         wal_path: participant.wal_path.clone(),
+                                        range: participant.range,
                                         patch,
                                     });
                                 }
@@ -358,9 +365,19 @@ impl LogicalGroupCommit {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ManifestParticipant {
+    /// Version 1 manifests predate configurable partition paths. Their
+    /// partition identity is recovered from the strict legacy filename.
+    LegacyV1,
+    Main,
+    Partition(PartitionRange),
+}
+
 #[derive(Clone, Debug)]
 struct ManifestEntry {
     wal_path: String,
+    participant: ManifestParticipant,
     offset: u64,
     frame: Arc<Buffer>,
 }
@@ -376,6 +393,9 @@ fn encode_manifest(entries: &[WalGroupCommitEntry]) -> Result<Arc<Buffer>> {
         .checked_add(MANIFEST_FOOTER_SIZE)
         .ok_or(LimboError::TooBig)?;
     for entry in entries {
+        if let Some(range) = entry.range {
+            range.validate()?;
+        }
         total = total
             .checked_add(MANIFEST_ENTRY_HEADER_SIZE)
             .and_then(|size| size.checked_add(entry.wal_path.len()))
@@ -396,6 +416,12 @@ fn encode_manifest(entries: &[WalGroupCommitEntry]) -> Result<Arc<Buffer>> {
         bytes.extend_from_slice(&path_len.to_le_bytes());
         bytes.extend_from_slice(&frame_len.to_le_bytes());
         bytes.extend_from_slice(&entry.patch.offset.to_le_bytes());
+        let (range_start, range_end) = entry
+            .range
+            .map(|range| (range.start, range.end))
+            .unwrap_or((0, 0));
+        bytes.extend_from_slice(&range_start.to_le_bytes());
+        bytes.extend_from_slice(&range_end.to_le_bytes());
         bytes.extend_from_slice(entry.wal_path.as_bytes());
         bytes.extend_from_slice(entry.patch.frame.as_slice());
     }
@@ -428,6 +454,17 @@ fn take_u64(bytes: &[u8], cursor: &mut usize) -> Result<u64> {
     Ok(u64::from_le_bytes(value.try_into().unwrap()))
 }
 
+fn take_i64(bytes: &[u8], cursor: &mut usize) -> Result<i64> {
+    let end = cursor.checked_add(8).ok_or_else(|| {
+        LimboError::Corrupt("time partition commit manifest offset overflow".to_string())
+    })?;
+    let value = bytes.get(*cursor..end).ok_or_else(|| {
+        LimboError::Corrupt("truncated time partition commit manifest".to_string())
+    })?;
+    *cursor = end;
+    Ok(i64::from_le_bytes(value.try_into().unwrap()))
+}
+
 fn parse_manifest(buffer: &Arc<Buffer>) -> Result<Vec<ManifestEntry>> {
     let bytes = buffer.as_slice();
     if bytes.len() < MANIFEST_HEADER_SIZE + MANIFEST_FOOTER_SIZE {
@@ -451,7 +488,7 @@ fn parse_manifest(buffer: &Arc<Buffer>) -> Result<Vec<ManifestEntry>> {
 
     let mut cursor = 8;
     let version = take_u32(bytes, &mut cursor)?;
-    if version != MANIFEST_VERSION {
+    if version != LEGACY_MANIFEST_VERSION && version != MANIFEST_VERSION {
         return Err(LimboError::Corrupt(format!(
             "unsupported time partition commit manifest version {version}"
         )));
@@ -468,6 +505,24 @@ fn parse_manifest(buffer: &Arc<Buffer>) -> Result<Vec<ManifestEntry>> {
         let path_len = take_u32(bytes, &mut cursor)? as usize;
         let frame_len = take_u32(bytes, &mut cursor)? as usize;
         let offset = take_u64(bytes, &mut cursor)?;
+        let participant = if version == MANIFEST_VERSION {
+            let range_start = take_i64(bytes, &mut cursor)?;
+            let range_end = take_i64(bytes, &mut cursor)?;
+            if range_start == 0 && range_end == 0 {
+                ManifestParticipant::Main
+            } else if range_start < range_end {
+                ManifestParticipant::Partition(PartitionRange {
+                    start: range_start,
+                    end: range_end,
+                })
+            } else {
+                return Err(LimboError::Corrupt(format!(
+                    "invalid time partition range [{range_start}, {range_end}) in commit manifest"
+                )));
+            }
+        } else {
+            ManifestParticipant::LegacyV1
+        };
         validate_frame_shape(offset, frame_len)?;
         let path_end = cursor.checked_add(path_len).ok_or_else(|| {
             LimboError::Corrupt("time partition commit manifest path overflow".to_string())
@@ -494,6 +549,7 @@ fn parse_manifest(buffer: &Arc<Buffer>) -> Result<Vec<ManifestEntry>> {
         }
         entries.push(ManifestEntry {
             wal_path,
+            participant,
             offset,
             frame: Arc::new(Buffer::new(bytes[path_end..frame_end].to_vec())),
         });
@@ -616,6 +672,14 @@ impl ManifestWriter {
         loop {
             match &self.phase {
                 ManifestWritePhase::Start => {
+                    if let Some(limit) = io.max_physical_file_size() {
+                        if self.bytes.len() as u64 > limit {
+                            return Err(LimboError::DatabaseFull(format!(
+                                "logical transaction commit record is {} bytes, larger than the configured {limit} byte physical-file limit; split the transaction into fewer time ranges",
+                                self.bytes.len()
+                            )));
+                        }
+                    }
                     match io.open_file(&self.path, OpenFlags::None, false) {
                         Ok(file) if file.size()? != 0 => {
                             return Err(LimboError::Corrupt(format!(
@@ -877,6 +941,7 @@ pub(crate) struct ManifestRecovery {
     path: String,
     temp_path: String,
     readonly: bool,
+    partition_paths: PartitionRecoveryPaths,
     phase: RecoveryPhase,
 }
 
@@ -891,13 +956,19 @@ impl std::fmt::Debug for ManifestRecovery {
 }
 
 impl ManifestRecovery {
-    pub(crate) fn new(database_path: &str, main_wal_path: &str, readonly: bool) -> Self {
+    pub(crate) fn new(
+        database_path: &str,
+        main_wal_path: &str,
+        readonly: bool,
+        partition_paths: PartitionRecoveryPaths,
+    ) -> Self {
         Self {
             database_path: database_path.to_string(),
             main_wal_path: main_wal_path.to_string(),
             path: manifest_path(database_path),
             temp_path: manifest_temp_path(database_path),
             readonly,
+            partition_paths,
             phase: RecoveryPhase::Start,
         }
     }
@@ -992,7 +1063,12 @@ impl ManifestRecovery {
                         ));
                     }
                     let entries = parse_manifest(&buffer)?;
-                    validate_recovery_paths(&self.database_path, &self.main_wal_path, &entries)?;
+                    validate_recovery_paths(
+                        &self.database_path,
+                        &self.main_wal_path,
+                        &self.partition_paths,
+                        &entries,
+                    )?;
                     self.start_entry(io, file, entries, 0)?;
                 }
                 RecoveryPhase::ReadingFrame {
@@ -1212,12 +1288,13 @@ impl ManifestRecovery {
 }
 
 /// A commit manifest is ordinary database-adjacent input, not an authority to
-/// write arbitrary files. The main WAL may use the explicit path supplied by
-/// the open options; every partition WAL must have the exact path that the native
-/// default layout derives from the logical database path.
+/// write arbitrary files. Version 2 records the exact range for every physical
+/// partition, so recovery can render and compare its configured WAL path.
+/// Version 1 is accepted only for the strict legacy default layout.
 fn validate_recovery_paths(
     database_path: &str,
     main_wal_path: &str,
+    partition_paths: &PartitionRecoveryPaths,
     entries: &[ManifestEntry],
 ) -> Result<()> {
     let partition_directory = PathBuf::from(format!("{database_path}.partitions"));
@@ -1226,16 +1303,27 @@ fn validate_recovery_paths(
 
     for entry in entries {
         let path = Path::new(&entry.wal_path);
-        let is_main = path == main_wal_path;
-        let is_daily = path.parent() == Some(partition_directory.as_path())
-            && path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| name.strip_suffix("-wal"))
-                .is_some_and(|name| super::parse_partition_database_file_name(name).is_some());
-        if !is_main && !is_daily {
+        let allowed = match entry.participant {
+            ManifestParticipant::Main => path == main_wal_path,
+            ManifestParticipant::Partition(range) => {
+                path == partition_paths.wal_path_for_range(range)?.as_path()
+            }
+            ManifestParticipant::LegacyV1 if path == main_wal_path => true,
+            ManifestParticipant::LegacyV1 => {
+                partition_paths.is_legacy_default_for(database_path)
+                    && path.parent() == Some(partition_directory.as_path())
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .and_then(|name| name.strip_suffix("-wal"))
+                        .is_some_and(|name| {
+                            super::parse_partition_database_file_name(name).is_some()
+                        })
+            }
+        };
+        if !allowed {
             return Err(LimboError::Corrupt(format!(
-                "time partition commit manifest contains a WAL path outside the logical database: '{}'",
+                "time partition commit manifest contains a WAL path that does not match the configured logical database: '{}'",
                 entry.wal_path
             )));
         }
@@ -1275,9 +1363,13 @@ fn validate_existing_frame(current: &[u8], entry: &ManifestEntry) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::MemoryIO;
     #[cfg(feature = "io_memory_yield")]
     use crate::io::MemoryYieldIO;
+    use crate::io::{MemoryIO, MultiplexIO, MultiplexOptions};
+
+    fn recovery_paths(database_path: &str) -> PartitionRecoveryPaths {
+        super::super::PartitionCatalog::for_database_path(database_path).recovery_paths()
+    }
 
     fn entry(path: &str, page_size: usize, offset: u64) -> WalGroupCommitEntry {
         let mut frame = vec![0; WAL_FRAME_HEADER_SIZE + page_size];
@@ -1285,13 +1377,37 @@ mod tests {
         frame[4..8].copy_from_slice(&9u32.to_be_bytes());
         frame[8..12].copy_from_slice(&11u32.to_be_bytes());
         frame[12..16].copy_from_slice(&13u32.to_be_bytes());
+        let range = Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix("-wal"))
+            .and_then(super::super::parse_partition_database_file_name);
         WalGroupCommitEntry {
             wal_path: path.to_string(),
+            range,
             patch: WalGroupCommitPatch {
                 offset,
                 frame: Arc::new(Buffer::new(frame)),
             },
         }
+    }
+
+    fn encode_legacy_manifest(entries: &[WalGroupCommitEntry]) -> Arc<Buffer> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&MANIFEST_MAGIC);
+        bytes.extend_from_slice(&LEGACY_MANIFEST_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for entry in entries {
+            bytes.extend_from_slice(&(entry.wal_path.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&(entry.patch.frame.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&entry.patch.offset.to_le_bytes());
+            bytes.extend_from_slice(entry.wal_path.as_bytes());
+            bytes.extend_from_slice(entry.patch.frame.as_slice());
+        }
+        let crc = crc32c::crc32c(&bytes);
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&MANIFEST_END_MAGIC.to_le_bytes());
+        Arc::new(Buffer::new(bytes))
     }
 
     #[test]
@@ -1310,6 +1426,13 @@ mod tests {
         assert_eq!(decoded.len(), entries.len());
         for (decoded, original) in decoded.iter().zip(entries.iter()) {
             assert_eq!(decoded.wal_path, original.wal_path);
+            assert_eq!(
+                decoded.participant,
+                original
+                    .range
+                    .map(ManifestParticipant::Partition)
+                    .unwrap_or(ManifestParticipant::Main)
+            );
             assert_eq!(decoded.offset, original.patch.offset);
             assert_eq!(decoded.frame.as_slice(), original.patch.frame.as_slice());
         }
@@ -1331,6 +1454,34 @@ mod tests {
             parse_manifest(&encode_manifest(&[misaligned]).unwrap()),
             Err(LimboError::Corrupt(_))
         ));
+    }
+
+    #[test]
+    fn manifest_fails_before_publication_when_it_cannot_fit_atomically() {
+        let inner = Arc::new(MemoryIO::new());
+        let io: Arc<dyn IO> = Arc::new(MultiplexIO::new(
+            inner.clone(),
+            MultiplexOptions::new(64 * 1024).unwrap(),
+        ));
+        let entries = (0..20)
+            .map(|index| {
+                entry(
+                    &format!("main.db.partitions/range-{index}.db-wal"),
+                    4096,
+                    32,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut writer = ManifestWriter::new("main.db", &entries).unwrap();
+
+        assert!(matches!(
+            writer.step(&io, FileSyncType::Fsync),
+            Err(LimboError::DatabaseFull(_))
+        ));
+        assert!(!writer.decision_published());
+        assert!(inner
+            .open_file(&manifest_temp_path("main.db"), OpenFlags::None, false)
+            .is_err());
     }
 
     #[test]
@@ -1416,7 +1567,8 @@ mod tests {
                 > 0
         );
 
-        let mut recovery = ManifestRecovery::new("main.db", "main.db-wal", false);
+        let mut recovery =
+            ManifestRecovery::new("main.db", "main.db-wal", false, recovery_paths("main.db"));
         assert!(matches!(
             recovery.step(&io, FileSyncType::Fsync).unwrap(),
             IOResult::Done(())
@@ -1442,6 +1594,85 @@ mod tests {
     }
 
     #[test]
+    fn custom_partition_manifest_recovers_only_the_exact_configured_range_path() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let catalog = super::super::PartitionCatalog::for_database_path("main.db");
+        catalog
+            .configure_paths("archive", "{timestamp}/plugin-a/data-{range_duration}.db")
+            .unwrap();
+        let paths = catalog.recovery_paths();
+        let range = PartitionRange {
+            start: 0,
+            end: 15 * 60 * 1_000_000,
+        };
+        let mut partition = entry("archive/0/plugin-a/data-15m.db-wal", 4096, 32);
+        partition.range = Some(range);
+        let mut staged = partition.patch.frame.as_slice().to_vec();
+        staged[4..8].fill(0);
+        write_exact(
+            &io,
+            &partition.wal_path,
+            partition.patch.offset,
+            Arc::new(Buffer::new(staged)),
+        );
+
+        let mut writer = ManifestWriter::new("main.db", std::slice::from_ref(&partition)).unwrap();
+        assert!(matches!(
+            writer.step(&io, FileSyncType::Fsync).unwrap(),
+            IOResult::Done(())
+        ));
+        let mut recovery = ManifestRecovery::new("main.db", "main.db-wal", false, paths.clone());
+        assert!(matches!(
+            recovery.step(&io, FileSyncType::Fsync).unwrap(),
+            IOResult::Done(())
+        ));
+        assert_eq!(
+            read_exact(
+                &io,
+                &partition.wal_path,
+                partition.patch.offset,
+                partition.patch.frame.len(),
+            ),
+            partition.patch.frame.as_slice()
+        );
+
+        let mut wrong_plugin = partition;
+        wrong_plugin.wal_path = "archive/0/plugin-b/data-15m.db-wal".to_string();
+        let decoded = parse_manifest(&encode_manifest(&[wrong_plugin]).unwrap()).unwrap();
+        assert!(matches!(
+            validate_recovery_paths("main.db", "main.db-wal", &paths, &decoded),
+            Err(LimboError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn legacy_manifest_paths_are_accepted_only_with_the_default_layout() {
+        let partition = entry("main.db.partitions/2026-08-21.db-wal", 4096, 32);
+        let decoded = parse_manifest(&encode_legacy_manifest(&[partition])).unwrap();
+        validate_recovery_paths(
+            "main.db",
+            "main.db-wal",
+            &recovery_paths("main.db"),
+            &decoded,
+        )
+        .unwrap();
+
+        let catalog = super::super::PartitionCatalog::for_database_path("main.db");
+        catalog
+            .configure_paths("archive", "{date}/plugin-a/data{range_suffix}.db")
+            .unwrap();
+        assert!(matches!(
+            validate_recovery_paths(
+                "main.db",
+                "main.db-wal",
+                &catalog.recovery_paths(),
+                &decoded,
+            ),
+            Err(LimboError::Corrupt(_))
+        ));
+    }
+
+    #[test]
     fn readonly_open_requires_writable_recovery_for_a_durable_manifest() {
         let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
         let entry = entry("main.db-wal", 4096, 32);
@@ -1460,7 +1691,8 @@ mod tests {
             IOResult::Done(())
         ));
 
-        let mut recovery = ManifestRecovery::new("main.db", "main.db-wal", true);
+        let mut recovery =
+            ManifestRecovery::new("main.db", "main.db-wal", true, recovery_paths("main.db"));
         assert!(matches!(
             recovery.step(&io, FileSyncType::Fsync),
             Err(LimboError::ReadOnly)
@@ -1494,7 +1726,8 @@ mod tests {
             IOResult::Done(())
         ));
 
-        let mut recovery = ManifestRecovery::new("main.db", "main.db-wal", false);
+        let mut recovery =
+            ManifestRecovery::new("main.db", "main.db-wal", false, recovery_paths("main.db"));
         assert!(matches!(
             recovery.step(&io, FileSyncType::Fsync),
             Err(LimboError::Corrupt(_))
@@ -1518,7 +1751,8 @@ mod tests {
             Arc::new(Buffer::new(vec![1, 2, 3, 4])),
         );
 
-        let mut recovery = ManifestRecovery::new("main.db", "main.db-wal", false);
+        let mut recovery =
+            ManifestRecovery::new("main.db", "main.db-wal", false, recovery_paths("main.db"));
         assert!(matches!(
             recovery.step(&io, FileSyncType::Fsync).unwrap(),
             IOResult::Done(())
@@ -1538,13 +1772,24 @@ mod tests {
         let encoded = encode_manifest(&entries).unwrap();
         let decoded = parse_manifest(&encoded).unwrap();
         assert!(matches!(
-            validate_recovery_paths("main.db", "main.db-wal", &decoded),
+            validate_recovery_paths(
+                "main.db",
+                "main.db-wal",
+                &recovery_paths("main.db"),
+                &decoded,
+            ),
             Err(LimboError::Corrupt(_))
         ));
 
         let entries = vec![entry("main.db.partitions/2026-08-21.db-wal", 4096, 32)];
         let decoded = parse_manifest(&encode_manifest(&entries).unwrap()).unwrap();
-        validate_recovery_paths("main.db", "main.db-wal", &decoded).unwrap();
+        validate_recovery_paths(
+            "main.db",
+            "main.db-wal",
+            &recovery_paths("main.db"),
+            &decoded,
+        )
+        .unwrap();
 
         let entries = vec![entry(
             "main.db.partitions/segment-0_900000000.db-wal",
@@ -1552,7 +1797,13 @@ mod tests {
             32,
         )];
         let decoded = parse_manifest(&encode_manifest(&entries).unwrap()).unwrap();
-        validate_recovery_paths("main.db", "main.db-wal", &decoded).unwrap();
+        validate_recovery_paths(
+            "main.db",
+            "main.db-wal",
+            &recovery_paths("main.db"),
+            &decoded,
+        )
+        .unwrap();
 
         let entries = vec![entry(
             "main.db.partitions/segment-00_900000000.db-wal",
@@ -1561,13 +1812,24 @@ mod tests {
         )];
         let decoded = parse_manifest(&encode_manifest(&entries).unwrap()).unwrap();
         assert!(matches!(
-            validate_recovery_paths("main.db", "main.db-wal", &decoded),
+            validate_recovery_paths(
+                "main.db",
+                "main.db-wal",
+                &recovery_paths("main.db"),
+                &decoded,
+            ),
             Err(LimboError::Corrupt(_))
         ));
 
         let custom_main = vec![entry("custom/main.wal", 4096, 32)];
         let decoded = parse_manifest(&encode_manifest(&custom_main).unwrap()).unwrap();
-        validate_recovery_paths("main.db", "custom/main.wal", &decoded).unwrap();
+        validate_recovery_paths(
+            "main.db",
+            "custom/main.wal",
+            &recovery_paths("main.db"),
+            &decoded,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1578,7 +1840,12 @@ mod tests {
         ];
         let decoded = parse_manifest(&encode_manifest(&entries).unwrap()).unwrap();
         assert!(matches!(
-            validate_recovery_paths("main.db", "main.db-wal", &decoded),
+            validate_recovery_paths(
+                "main.db",
+                "main.db-wal",
+                &recovery_paths("main.db"),
+                &decoded,
+            ),
             Err(LimboError::Corrupt(_))
         ));
     }

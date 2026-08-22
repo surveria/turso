@@ -19,9 +19,9 @@ use tracing_subscriber::{
 };
 use turso_core::{
     storage::database::DatabaseFile, types::AsValueRef, Connection, Database, DatabaseOpts,
-    DatabaseStorage, EncryptionKey, IOResult, LimboError, OpenDbAsyncState, OpenFlags, OpenOptions,
-    PageCodec, PageCodecContext, PageCodecHeaderInfo, PageCodecId, PageLocation, QueryMode,
-    SqliteDialect, Statement, StepResult, IO,
+    DatabaseStorage, EncryptionKey, IOResult, LimboError, MultiplexIO, MultiplexOptions,
+    OpenDbAsyncState, OpenFlags, OpenOptions, PageCodec, PageCodecContext, PageCodecHeaderInfo,
+    PageCodecId, PageLocation, QueryMode, SqliteDialect, Statement, StepResult, IO,
 };
 
 use crate::{
@@ -582,6 +582,8 @@ fn open_flags_from_capi(flags: u32) -> Result<OpenFlags, TursoError> {
 
 pub struct TursoDatabase {
     config: TursoDatabaseConfig,
+    max_physical_file_size_bytes: Option<u64>,
+    time_partition_paths: Mutex<Option<(std::path::PathBuf, String)>>,
     open_state: Mutex<TursoDatabaseOpenState>,
     db: Arc<Mutex<Option<Arc<Database>>>>,
     io: Mutex<Option<Arc<dyn turso_core::IO>>>,
@@ -885,10 +887,36 @@ impl TursoDatabase {
     pub fn new(config: TursoDatabaseConfig) -> Arc<Self> {
         Arc::new(Self {
             config,
+            max_physical_file_size_bytes: None,
+            time_partition_paths: Mutex::new(None),
             db: Arc::new(Mutex::new(None)),
             open_state: Mutex::new(TursoDatabaseOpenState::new()),
             io: Mutex::new(None),
         })
+    }
+
+    /// Create a database whose logical database and WAL files are split into
+    /// bounded physical chunks. The base path is chunk zero; later chunks use
+    /// `.001`, `.002`, and so on.
+    pub fn new_with_max_physical_file_size(
+        config: TursoDatabaseConfig,
+        max_file_size_bytes: u64,
+    ) -> Result<Arc<Self>, TursoError> {
+        MultiplexOptions::new(max_file_size_bytes).map_err(TursoError::from)?;
+        if config.db_file.is_some() {
+            return Err(TursoError::Misuse(
+                "a maximum physical file size cannot be combined with custom DatabaseStorage"
+                    .to_string(),
+            ));
+        }
+        Ok(Arc::new(Self {
+            config,
+            max_physical_file_size_bytes: Some(max_file_size_bytes),
+            time_partition_paths: Mutex::new(None),
+            db: Arc::new(Mutex::new(None)),
+            open_state: Mutex::new(TursoDatabaseOpenState::new()),
+            io: Mutex::new(None),
+        }))
     }
 
     /// Get the config IO or open a new vfs IO from the config
@@ -945,7 +973,12 @@ impl TursoDatabase {
                 },
             }
         };
-        Ok(io)
+        if let Some(max_file_size) = self.max_physical_file_size_bytes {
+            let options = MultiplexOptions::new(max_file_size).map_err(TursoError::from)?;
+            Ok(Arc::new(MultiplexIO::new(io, options)))
+        } else {
+            Ok(io)
+        }
     }
 
     /// Async version of database opening that returns IOResult.
@@ -974,6 +1007,13 @@ impl TursoDatabase {
                     // the OS-level fcntl lock here would block every other
                     // multiprocess process from opening the same file.
                     let opts = self.config.database_opts();
+
+                    if self.max_physical_file_size_bytes.is_some() && opts.enable_multiprocess_wal {
+                        return Err(TursoError::Misuse(
+                            "maximum physical file size is not yet supported with multiprocess WAL"
+                                .to_string(),
+                        ));
+                    }
 
                     if self.config.encryption.is_some() && !opts.enable_encryption {
                         return Err(TursoError::Error(
@@ -1019,12 +1059,17 @@ impl TursoDatabase {
                     let opts = state.opts.expect("opts must be initialized in Init phase");
                     let open_flags = state.open_flags;
 
-                    let options = OpenOptions::new(Arc::new(SqliteDialect))
+                    let mut options = OpenOptions::new(Arc::new(SqliteDialect))
                         .storage(db_file)
                         .flags(open_flags)
                         .db_opts(opts)
                         .encryption(self.config.encryption.clone())
                         .page_codec(self.config.page_codec.clone());
+                    if let Some((directory, path_template)) =
+                        self.time_partition_paths.lock().unwrap().clone()
+                    {
+                        options = options.time_partition_paths(directory, path_template);
+                    }
                     match Database::open_async(
                         &mut state.open_db_state,
                         io.clone(),
@@ -1100,6 +1145,46 @@ impl TursoDatabase {
             .as_ref()
             .ok_or_else(|| TursoError::Misuse("database must be opened first".to_string()))?;
         Ok(db.time_partition_interval_micros())
+    }
+
+    pub fn configure_time_partition_paths(
+        &self,
+        directory: impl Into<std::path::PathBuf>,
+        path_template: &str,
+    ) -> Result<(), TursoError> {
+        let directory = directory.into();
+        let open_state = self.open_state.lock().unwrap();
+        let inner_db = self.db.lock().unwrap();
+        if let Some(db) = inner_db.as_ref() {
+            db.configure_time_partition_paths(directory.clone(), path_template)
+                .map_err(TursoError::from)?;
+        } else if !matches!(open_state.phase, TursoDatabaseOpenPhase::Init) {
+            return Err(TursoError::Misuse(
+                "time partition paths must be configured before database opening begins"
+                    .to_string(),
+            ));
+        }
+        *self.time_partition_paths.lock().unwrap() = Some((directory, path_template.to_string()));
+        Ok(())
+    }
+
+    pub fn time_partition_path_configuration(
+        &self,
+    ) -> Result<(std::path::PathBuf, String), TursoError> {
+        let inner_db = self.db.lock().unwrap();
+        if let Some(db) = inner_db.as_ref() {
+            return Ok(db.time_partition_path_configuration());
+        }
+        self.time_partition_paths
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| {
+                TursoError::Misuse(
+                    "time partition paths are not configured and the database is not open"
+                        .to_string(),
+                )
+            })
     }
 
     /// helper method to get C raw container with TursoDatabase instance
@@ -1219,6 +1304,20 @@ impl TursoConnection {
 
     pub fn time_partition_interval_micros(&self) -> i64 {
         self.connection.time_partition_interval_micros()
+    }
+
+    pub fn configure_time_partition_paths(
+        &self,
+        directory: impl Into<std::path::PathBuf>,
+        path_template: &str,
+    ) -> Result<(), TursoError> {
+        self.connection
+            .configure_time_partition_paths(directory, path_template)
+            .map_err(TursoError::from)
+    }
+
+    pub fn time_partition_path_configuration(&self) -> (std::path::PathBuf, String) {
+        self.connection.time_partition_path_configuration()
     }
 
     pub fn time_partitions(&self) -> Result<Vec<turso_core::PartitionRange>, TursoError> {

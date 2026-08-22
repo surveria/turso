@@ -156,6 +156,9 @@ pub struct Builder {
     vfs: IoBackend,
     encryption_opts: Option<turso_sdk_kit::rsapi::EncryptionOpts>,
     time_partition_interval_micros: Option<i64>,
+    time_partition_directory: Option<std::path::PathBuf>,
+    time_partition_path_template: Option<String>,
+    max_physical_file_size_bytes: Option<u64>,
     io: Option<Arc<dyn turso_core::IO>>,
 }
 
@@ -178,6 +181,9 @@ impl Builder {
             vfs: IoBackend::Default,
             encryption_opts: None,
             time_partition_interval_micros: None,
+            time_partition_directory: None,
+            time_partition_path_template: None,
+            max_physical_file_size_bytes: None,
             io: None,
         }
     }
@@ -196,6 +202,33 @@ impl Builder {
     /// Existing files keep their original ranges.
     pub fn time_partition_interval_micros(mut self, interval_micros: i64) -> Self {
         self.time_partition_interval_micros = Some(interval_micros);
+        self
+    }
+
+    /// Configure the root and relative template for physical time-range files.
+    ///
+    /// The template may use `{partition}`, calendar fields such as `{date}`,
+    /// exact `{range_start}` and `{range_end}` boundaries, `{range_suffix}`,
+    /// Unix-second `{timestamp}`, and duration fields such as
+    /// `{range_duration}` or `{range_duration_minutes}`. A date plus
+    /// `{range_suffix}`, or a whole-second timestamp plus duration, remains
+    /// unique after an interval change. Apply the same configuration on every
+    /// fresh open.
+    pub fn time_partition_paths(
+        mut self,
+        directory: impl Into<std::path::PathBuf>,
+        path_template: impl Into<String>,
+    ) -> Self {
+        self.time_partition_directory = Some(directory.into());
+        self.time_partition_path_template = Some(path_template.into());
+        self
+    }
+
+    /// Limit each physical database or WAL chunk. The limit must be at least
+    /// 64 KiB and a multiple of 64 KiB. Overflow chunks use `.001`, `.002`,
+    /// and so on. Apply the same limit on every reopen after rollover.
+    pub fn max_physical_file_size_bytes(mut self, max_file_size_bytes: u64) -> Self {
+        self.max_physical_file_size_bytes = Some(max_file_size_bytes);
         self
     }
 
@@ -314,22 +347,39 @@ impl Builder {
     pub async fn build(self) -> Result<Database> {
         let features = self.build_features_string();
         let time_partition_interval_micros = self.time_partition_interval_micros;
-        let db =
-            turso_sdk_kit::rsapi::TursoDatabase::new(turso_sdk_kit::rsapi::TursoDatabaseConfig {
-                path: self.path,
-                experimental_features: features,
-                async_io: true,
-                encryption: self.encryption_opts,
-                vfs: self.vfs,
-                io: self.io,
-                db_file: None,
-                page_codec: None,
-                open_flags: if self.read_only {
-                    turso_core::OpenFlags::ReadOnly
-                } else {
-                    turso_core::OpenFlags::default()
-                },
-            });
+        let time_partition_directory = self.time_partition_directory;
+        let time_partition_path_template = self.time_partition_path_template;
+        let max_physical_file_size_bytes = self.max_physical_file_size_bytes;
+        let config = turso_sdk_kit::rsapi::TursoDatabaseConfig {
+            path: self.path,
+            experimental_features: features,
+            async_io: true,
+            encryption: self.encryption_opts,
+            vfs: self.vfs,
+            io: self.io,
+            db_file: None,
+            page_codec: None,
+            open_flags: if self.read_only {
+                turso_core::OpenFlags::ReadOnly
+            } else {
+                turso_core::OpenFlags::default()
+            },
+        };
+        let db = if let Some(max_file_size_bytes) = max_physical_file_size_bytes {
+            turso_sdk_kit::rsapi::TursoDatabase::new_with_max_physical_file_size(
+                config,
+                max_file_size_bytes,
+            )?
+        } else {
+            turso_sdk_kit::rsapi::TursoDatabase::new(config)
+        };
+        match (time_partition_directory, time_partition_path_template) {
+            (Some(directory), Some(path_template)) => {
+                db.configure_time_partition_paths(directory, &path_template)?;
+            }
+            (None, None) => {}
+            _ => unreachable!("time_partition_paths sets both values"),
+        }
         while let Some(io_c) = db.open()?.io() {
             // At this point IO must already be created
             let io = db
@@ -376,6 +426,22 @@ impl Database {
     pub fn time_partition_interval_micros(&self) -> Result<i64> {
         self.inner
             .time_partition_interval_micros()
+            .map_err(Error::from)
+    }
+
+    pub fn configure_time_partition_paths(
+        &self,
+        directory: impl Into<std::path::PathBuf>,
+        path_template: &str,
+    ) -> Result<()> {
+        self.inner
+            .configure_time_partition_paths(directory, path_template)
+            .map_err(Error::from)
+    }
+
+    pub fn time_partition_path_configuration(&self) -> Result<(std::path::PathBuf, String)> {
+        self.inner
+            .time_partition_path_configuration()
             .map_err(Error::from)
     }
 }

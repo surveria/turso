@@ -2414,6 +2414,7 @@ impl Program {
             if pager.holds_write_lock() {
                 participants.push(crate::partition::commit::GroupCommitPager {
                     wal_path: connection.db.wal_path().to_string(),
+                    range: None,
                     pager: pager.clone(),
                 });
             }

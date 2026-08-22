@@ -55,11 +55,13 @@ cfg_block! {
 mod memory;
 #[cfg(feature = "io_memory_yield")]
 mod memory_yield;
+mod multiplex;
 #[cfg(feature = "fs")]
 mod vfs;
 pub use memory::MemoryIO;
 #[cfg(feature = "io_memory_yield")]
 pub use memory_yield::MemoryYieldIO;
+pub use multiplex::{MultiplexIO, MultiplexOptions};
 pub mod clock;
 mod common;
 mod completions;
@@ -484,6 +486,12 @@ pub trait IO: Clock + Send + Sync {
         false
     }
 
+    /// Physical chunk size when this IO exposes logical files through a
+    /// multiplexing layer.
+    fn max_physical_file_size(&self) -> Option<u64> {
+        None
+    }
+
     fn step(&self) -> Result<()> {
         Ok(())
     }
@@ -715,6 +723,13 @@ pub enum Buffer {
         data: BufferData,
         start: usize,
     },
+    /// A bounded view into another buffer. The parent stays alive until every
+    /// asynchronous operation using the view has completed.
+    View {
+        data: Arc<Buffer>,
+        start: usize,
+        len: usize,
+    },
     Pooled(ArenaBuffer),
 }
 
@@ -732,6 +747,13 @@ impl Debug for Buffer {
                     data.len() - start
                 )
             }
+            Self::View {
+                data: _,
+                start,
+                len,
+            } => {
+                write!(f, "View({start}..{}, view_len={len})", start + len)
+            }
         }
     }
 }
@@ -748,7 +770,7 @@ impl Drop for Buffer {
                     cache.return_buffer(buffer, underlying_len);
                 });
             }
-            Self::Pooled(_) | Self::Shared(_) => {}
+            Self::Pooled(_) | Self::Shared(_) | Self::View { .. } => {}
         }
     }
 }
@@ -784,11 +806,24 @@ impl Buffer {
         }
     }
 
+    /// Return a zero-copy bounded view into `data`.
+    pub fn new_view(data: Arc<Buffer>, start: usize, len: usize) -> Self {
+        let end = start
+            .checked_add(len)
+            .expect("Buffer::new_view range overflow");
+        assert!(
+            end <= data.len(),
+            "Buffer::new_view: range {start}..{end} exceeds buffer length {}",
+            data.len()
+        );
+        Self::View { data, start, len }
+    }
+
     /// Returns the index of the underlying `Arena` if it was registered with
     /// io_uring. Only for use with `UringIO` backend.
     pub fn fixed_id(&self) -> Option<u32> {
         match self {
-            Self::Heap(..) | Self::HeapView { .. } | Self::Shared(..) => None,
+            Self::Heap(..) | Self::HeapView { .. } | Self::Shared(..) | Self::View { .. } => None,
             Self::Pooled(buf) => buf.fixed_id(),
         }
     }
@@ -812,6 +847,7 @@ impl Buffer {
             Self::Heap(buf) => buf.len(),
             Self::Shared(buf) => buf.len(),
             Self::HeapView { data, start } => data.len() - *start,
+            Self::View { len, .. } => *len,
             Self::Pooled(buf) => buf.logical_len(),
         }
     }
@@ -834,6 +870,11 @@ impl Buffer {
                     std::slice::from_raw_parts(data.as_ptr().add(*start), data.len() - *start)
                 }
             }
+            Self::View { data, start, len } => {
+                // SAFETY: the constructor bounds-checks this range, and the
+                // Arc keeps the parent allocation alive.
+                unsafe { std::slice::from_raw_parts(data.as_ptr().add(*start), *len) }
+            }
             Self::Pooled(buf) => buf,
         }
     }
@@ -848,6 +889,7 @@ impl Buffer {
             Self::Heap(buf) => buf.as_ptr(),
             Self::Shared(buf) => buf.as_ptr(),
             Self::HeapView { data, start } => unsafe { data.as_ptr().add(*start) },
+            Self::View { data, start, .. } => unsafe { data.as_ptr().add(*start) },
             Self::Pooled(buf) => buf.as_ptr(),
         }
     }
@@ -857,6 +899,7 @@ impl Buffer {
             Self::Heap(buf) => buf.as_ptr() as *mut u8,
             Self::Shared(_) => panic!("Buffer::Shared is immutable"),
             Self::HeapView { data, start } => unsafe { (data.as_ptr() as *mut u8).add(*start) },
+            Self::View { data, start, .. } => unsafe { data.as_mut_ptr().add(*start) },
             Self::Pooled(buf) => buf.as_ptr() as *mut u8,
         }
     }
@@ -868,7 +911,11 @@ impl Buffer {
 
     #[inline]
     pub fn is_heap(&self) -> bool {
-        matches!(self, Self::Heap(..) | Self::HeapView { .. })
+        match self {
+            Self::Heap(..) | Self::HeapView { .. } => true,
+            Self::View { data, .. } => data.is_heap(),
+            Self::Shared(..) | Self::Pooled(..) => false,
+        }
     }
 }
 
@@ -916,6 +963,17 @@ mod buffer_tests {
         assert_eq!(buffer.len(), 3);
         assert_eq!(buffer.as_slice(), &[2, 3, 4]);
         assert_eq!(buffer.as_ptr(), shared.as_ptr());
+    }
+
+    #[test]
+    fn bounded_buffer_view_shares_the_parent_allocation() {
+        let parent = Arc::new(Buffer::new(vec![0, 1, 2, 3, 4]));
+        let view = Buffer::new_view(parent.clone(), 1, 3);
+
+        assert_eq!(view.as_slice(), &[1, 2, 3]);
+        assert_eq!(view.as_ptr(), unsafe { parent.as_ptr().add(1) });
+        view.as_mut_slice().copy_from_slice(&[7, 8, 9]);
+        assert_eq!(parent.as_slice(), &[0, 7, 8, 9, 4]);
     }
 }
 
